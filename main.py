@@ -29,7 +29,12 @@ load_dotenv()
 from core.security import is_production_env, scrub_secrets
 import core.state as state
 from database import init_db
-from core.background import scheduled_queue_dispatcher_loop, background_automation_loop, async_action_dispatcher_loop
+from core.background import (
+    scheduled_queue_dispatcher_loop,
+    background_automation_loop,
+    async_action_dispatcher_loop,
+    swarm_cron_scheduler_loop,
+)
 from core.dependencies import get_current_tenant, get_current_user
 from routers import (
     auth_router,
@@ -40,7 +45,8 @@ from routers import (
     system_router,
     radar_router,
     admin_router,
-    billing_router
+    billing_router,
+    swarm_router,
 )
 
 # Re-export common handles for backwards compatibility
@@ -105,9 +111,10 @@ async def lifespan(app: FastAPI):
     state.action_dispatcher_task = asyncio.create_task(async_action_dispatcher_loop())
     state.bg_worker_task = asyncio.create_task(background_automation_loop())
     state.scheduler_worker_task = asyncio.create_task(scheduled_queue_dispatcher_loop())
+    swarm_task = asyncio.create_task(swarm_cron_scheduler_loop())
     yield
     logger.info("Shutting down X-VibeBot...")
-    for task in (state.action_dispatcher_task, state.bg_worker_task, state.scheduler_worker_task):
+    for task in (state.action_dispatcher_task, state.bg_worker_task, state.scheduler_worker_task, swarm_task):
         if task:
             task.cancel()
     for w in list(state.tenant_workers.values()):
@@ -240,6 +247,7 @@ app.include_router(system_router)
 app.include_router(radar_router)
 app.include_router(admin_router)
 app.include_router(billing_router)
+app.include_router(swarm_router)
 
 if __name__ == "__main__":
     import uvicorn

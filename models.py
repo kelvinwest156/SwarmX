@@ -223,6 +223,52 @@ class WebhookEvent(Base):
     processed_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class AgentWorkerConfig(Base):
+    """Per-tenant configuration, 5-field cron schedule, and live state for each Swarm specialist agent."""
+    __tablename__ = "agent_worker_configs"
+    __table_args__ = (
+        Index("ix_swarm_due", "is_enabled", "next_run_at"),
+    )
+
+    tenant_id = Column(String(64), primary_key=True, index=True)
+    agent_name = Column(String(32), primary_key=True)  # reply_guy | commentator | curator | scout | postman
+    is_enabled = Column(Boolean, default=False, nullable=False)
+    cron_expr = Column(String(64), default="0 */2 * * *", nullable=False)
+    timezone = Column(String(64), default="UTC", nullable=False)
+    settings_json = Column(Text, default="{}", nullable=False)
+    status = Column(String(32), default="idle", nullable=False)  # idle | running | error | paused
+    last_run_at = Column(DateTime, nullable=True)
+    next_run_at = Column(DateTime, nullable=True)
+    last_summary = Column(Text, nullable=True)
+    last_error = Column(Text, nullable=True)
+    runs_today = Column(Integer, default=0, nullable=False)
+    runs_today_date = Column(String(16), nullable=True)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class KnowledgeEntry(Base):
+    """Per-tenant shared Knowledge Repo written by Scout (or the user) and consumed by Postman."""
+    __tablename__ = "knowledge_entries"
+    __table_args__ = (
+        Index("ix_knowledge_tenant_created", "tenant_id", "created_at"),
+        Index("ix_knowledge_tenant_pinned_used", "tenant_id", "is_pinned", "used_by_postman"),
+    )
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    tenant_id = Column(String(64), nullable=False, index=True)
+    source_agent = Column(String(32), default="scout", nullable=False)  # scout | manual
+    topic = Column(String(160), nullable=False)
+    summary = Column(Text, nullable=False)
+    key_facts_json = Column(Text, default="[]", nullable=False)
+    source_url = Column(String(512), nullable=True)
+    suggested_query = Column(String(256), nullable=True)
+    relevance_score = Column(Integer, default=80, nullable=False)
+    is_pinned = Column(Boolean, default=False, nullable=False)
+    used_by_postman = Column(Boolean, default=False, nullable=False)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    expires_at = Column(DateTime, nullable=True)
+
+
 # ==============================================================================
 # Pydantic Schemas: Request Payloads (FastAPI validation)
 # ==============================================================================
@@ -483,3 +529,83 @@ class GenericActionResponse(BaseModel):
     status: str
     message: Optional[str] = None
     detail: Optional[Any] = None
+
+
+class AgentWorkerResponse(BaseModel):
+    """Swarm specialist agent status, schedule, and today's cost telemetry."""
+    agent_name: str
+    display_name: str
+    role_summary: str
+    is_enabled: bool
+    cron_expr: str
+    cron_human: str
+    timezone: str
+    settings: Dict[str, Any] = Field(default_factory=dict)
+    status: str
+    last_run_at: Optional[datetime] = None
+    next_run_at: Optional[datetime] = None
+    last_summary: Optional[str] = None
+    last_error: Optional[str] = None
+    runs_today: int = 0
+    tokens_today: int = 0
+    cost_usd_today: float = 0.0
+
+
+class AgentWorkerUpdatePayload(BaseModel):
+    """PATCH payload for updating a Swarm agent's toggle, cron schedule, timezone, or settings."""
+    is_enabled: Optional[bool] = None
+    cron_expr: Optional[str] = Field(None, max_length=64)
+    timezone: Optional[str] = Field(None, max_length=64)
+    settings: Optional[Dict[str, Any]] = None
+
+
+class CronPreviewRequest(BaseModel):
+    """Request payload for live 5-field cron validation and next-run preview."""
+    cron_expr: str = Field(..., max_length=64)
+    timezone: str = Field("UTC", max_length=64)
+
+
+class CronPreviewResponse(BaseModel):
+    """Result of validating a 5-field cron expression."""
+    valid: bool
+    error: Optional[str] = None
+    human_description: str = ""
+    timezone: str = "UTC"
+    min_interval_minutes: int = 15
+    next_runs: List[str] = Field(default_factory=list)
+
+
+class KnowledgeEntryCreate(BaseModel):
+    """Payload for manually adding a note to the tenant's Knowledge Repo."""
+    topic: str = Field(..., min_length=2, max_length=160)
+    summary: str = Field(..., min_length=5, max_length=2000)
+    key_facts: List[str] = Field(default_factory=list)
+    source_url: Optional[str] = Field(None, max_length=512)
+    suggested_query: Optional[str] = Field(None, max_length=256)
+    relevance_score: int = Field(85, ge=0, le=100)
+    is_pinned: bool = False
+
+
+class KnowledgeEntryUpdate(BaseModel):
+    """Payload for pinning/unpinning or editing a Knowledge Repo note."""
+    topic: Optional[str] = Field(None, min_length=2, max_length=160)
+    summary: Optional[str] = Field(None, min_length=5, max_length=2000)
+    key_facts: Optional[List[str]] = None
+    is_pinned: Optional[bool] = None
+    used_by_postman: Optional[bool] = None
+
+
+class KnowledgeEntryResponse(BaseModel):
+    """Serialized Knowledge Repo entry."""
+    id: int
+    source_agent: str
+    topic: str
+    summary: str
+    key_facts: List[str] = Field(default_factory=list)
+    source_url: Optional[str] = None
+    suggested_query: Optional[str] = None
+    relevance_score: int
+    is_pinned: bool
+    used_by_postman: bool
+    created_at: datetime
+    expires_at: Optional[datetime] = None

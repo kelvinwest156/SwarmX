@@ -151,6 +151,48 @@ CREATE TABLE IF NOT EXISTS public.webhook_events (
 ALTER TABLE public.platform_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.webhook_events ENABLE ROW LEVEL SECURITY;
 
+-- 5b. Swarm Specialist Agent Configs & Shared Knowledge Repo
+CREATE TABLE IF NOT EXISTS public.agent_worker_configs (
+    tenant_id VARCHAR(64) NOT NULL,
+    agent_name VARCHAR(32) NOT NULL,
+    is_enabled BOOLEAN NOT NULL DEFAULT false,
+    cron_expr VARCHAR(64) NOT NULL DEFAULT '0 */2 * * *',
+    timezone VARCHAR(64) NOT NULL DEFAULT 'UTC',
+    settings_json TEXT NOT NULL DEFAULT '{}',
+    status VARCHAR(32) NOT NULL DEFAULT 'idle',
+    last_run_at TIMESTAMP WITHOUT TIME ZONE,
+    next_run_at TIMESTAMP WITHOUT TIME ZONE,
+    last_summary TEXT,
+    last_error TEXT,
+    runs_today INTEGER NOT NULL DEFAULT 0,
+    runs_today_date VARCHAR(16),
+    updated_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT timezone('utc'::text, now()),
+    PRIMARY KEY (tenant_id, agent_name)
+);
+
+CREATE INDEX IF NOT EXISTS ix_swarm_due ON public.agent_worker_configs (is_enabled, next_run_at);
+ALTER TABLE public.agent_worker_configs ENABLE ROW LEVEL SECURITY;
+
+CREATE TABLE IF NOT EXISTS public.knowledge_entries (
+    id SERIAL PRIMARY KEY,
+    tenant_id VARCHAR(64) NOT NULL,
+    source_agent VARCHAR(32) NOT NULL DEFAULT 'scout',
+    topic VARCHAR(160) NOT NULL,
+    summary TEXT NOT NULL,
+    key_facts_json TEXT NOT NULL DEFAULT '[]',
+    source_url VARCHAR(512),
+    suggested_query VARCHAR(256),
+    relevance_score INTEGER NOT NULL DEFAULT 80,
+    is_pinned BOOLEAN NOT NULL DEFAULT false,
+    used_by_postman BOOLEAN NOT NULL DEFAULT false,
+    created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL DEFAULT timezone('utc'::text, now()),
+    expires_at TIMESTAMP WITHOUT TIME ZONE
+);
+
+CREATE INDEX IF NOT EXISTS ix_knowledge_tenant_created ON public.knowledge_entries (tenant_id, created_at);
+CREATE INDEX IF NOT EXISTS ix_knowledge_tenant_pinned_used ON public.knowledge_entries (tenant_id, is_pinned, used_by_postman);
+ALTER TABLE public.knowledge_entries ENABLE ROW LEVEL SECURITY;
+
 -- 6. Automatic Trigger: Provisions agent_config row on Supabase auth signup
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS TRIGGER AS $$

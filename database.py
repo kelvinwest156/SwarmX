@@ -30,6 +30,8 @@ from models import (
     TokenUsageLog,
     PlatformSettings,
     WebhookEvent,
+    AgentWorkerConfig,
+    KnowledgeEntry,
     _utc_naive,
 )
 from core.security import (
@@ -1700,5 +1702,456 @@ def get_admin_platform_metrics(db: Session, days: int = 7) -> Dict[str, Any]:
         "total_published_24h": int(tweet_agg.published_24h or 0),
         "total_published_all": int(tweet_agg.published_all or 0),
     }
+
+
+# ==============================================================================
+# Swarm Specialist Agents & Shared Knowledge Repo Helpers
+# ==============================================================================
+
+SWARM_AGENT_ORDER = ("reply_guy", "commentator", "curator", "scout", "postman")
+
+SWARM_AGENT_META: Dict[str, Dict[str, Any]] = {
+    "reply_guy": {
+        "display_name": "Reply Guy",
+        "role_summary": "Replies to comments on your own original posts with full thread context.",
+        "default_enabled": False,
+        "default_cron": "*/30 * * * *",
+        "default_settings": {"max_replies_per_run": 3},
+    },
+    "commentator": {
+        "display_name": "Commentator",
+        "role_summary": "Finds trending niche posts from other creators and drafts high-signal comments.",
+        "default_enabled": True,
+        "default_cron": "*/45 * * * *",
+        "default_settings": {"max_comments_per_run": 3},
+    },
+    "curator": {
+        "display_name": "Curator",
+        "role_summary": "Likes, reposts, or quote-tweets high-signal posts from your VIP accounts.",
+        "default_enabled": False,
+        "default_cron": "0 */2 * * *",
+        "default_settings": {"vip_accounts": [], "auto_execute": False, "max_items_per_run": 3},
+    },
+    "scout": {
+        "display_name": "Scout",
+        "role_summary": "Scans live web & X trends and saves structured research notes to the Knowledge Repo.",
+        "default_enabled": True,
+        "default_cron": "0 */2 * * *",
+        "default_settings": {"max_notes_per_run": 4},
+    },
+    "postman": {
+        "display_name": "Postman",
+        "role_summary": "Reads fresh or pinned notes from the Knowledge Repo to draft original posts & threads.",
+        "default_enabled": False,
+        "default_cron": "0 10,18 * * *",
+        "default_settings": {"prefer_thread": False},
+    },
+}
+
+
+def _parse_json_safe(raw: Optional[str], fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, type(fallback)) else fallback
+    except Exception:
+        return fallback
+
+
+def ensure_default_swarm_agents(db: Session, tenant_id: str) -> List[AgentWorkerConfig]:
+    """Idempotently provisions the 5 specialist Swarm agents for a tenant."""
+    from core.cron_utils import compute_next_run_utc
+
+    existing = {
+        row.agent_name: row
+        for row in db.query(AgentWorkerConfig).filter(AgentWorkerConfig.tenant_id == tenant_id).all()
+    }
+    created_any = False
+    for name in SWARM_AGENT_ORDER:
+        if name in existing:
+            continue
+        meta = SWARM_AGENT_META[name]
+        enabled = bool(meta["default_enabled"])
+        cron_expr = meta["default_cron"]
+        row = AgentWorkerConfig(
+            tenant_id=tenant_id,
+            agent_name=name,
+            is_enabled=enabled,
+            cron_expr=cron_expr,
+            timezone="UTC",
+            settings_json=json.dumps(meta["default_settings"]),
+            status="idle" if enabled else "paused",
+            next_run_at=compute_next_run_utc(cron_expr, "UTC") if enabled else None,
+            runs_today=0,
+            runs_today_date=datetime.utcnow().strftime("%Y-%m-%d"),
+        )
+        db.add(row)
+        existing[name] = row
+        created_any = True
+
+    if created_any:
+        db.commit()
+        for name in SWARM_AGENT_ORDER:
+            db.refresh(existing[name])
+
+    return [existing[name] for name in SWARM_AGENT_ORDER]
+
+
+def serialize_swarm_agent(
+    row: AgentWorkerConfig,
+    tokens_today: int = 0,
+    cost_usd_today: float = 0.0,
+) -> Dict[str, Any]:
+    from core.cron_utils import describe_cron_human
+
+    meta = SWARM_AGENT_META.get(row.agent_name, {})
+    today_str = datetime.utcnow().strftime("%Y-%m-%d")
+    runs_today = int(row.runs_today or 0) if row.runs_today_date == today_str else 0
+    settings = dict(meta.get("default_settings", {}))
+    settings.update(_parse_json_safe(row.settings_json, {}))
+    return {
+        "agent_name": row.agent_name,
+        "display_name": meta.get("display_name", row.agent_name.title()),
+        "role_summary": meta.get("role_summary", ""),
+        "is_enabled": bool(row.is_enabled),
+        "cron_expr": row.cron_expr,
+        "cron_human": describe_cron_human(row.cron_expr),
+        "timezone": row.timezone or "UTC",
+        "settings": settings,
+        "status": row.status or ("idle" if row.is_enabled else "paused"),
+        "last_run_at": row.last_run_at,
+        "next_run_at": row.next_run_at,
+        "last_summary": row.last_summary,
+        "last_error": row.last_error,
+        "runs_today": runs_today,
+        "tokens_today": int(tokens_today),
+        "cost_usd_today": round(float(cost_usd_today), 6),
+    }
+
+
+def get_swarm_agents_with_metrics(db: Session, tenant_id: str) -> List[Dict[str, Any]]:
+    """Returns all 5 Swarm agents for a tenant along with today's SQL-aggregated token & USD cost."""
+    rows = ensure_default_swarm_agents(db, tenant_id)
+    today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+
+    usage_rows = (
+        db.query(
+            TokenUsageLog.task_type,
+            func.coalesce(func.sum(TokenUsageLog.prompt_tokens + TokenUsageLog.completion_tokens), 0).label("tokens"),
+            func.coalesce(func.sum(TokenUsageLog.estimated_cost_usd), 0.0).label("cost"),
+        )
+        .filter(
+            TokenUsageLog.tenant_id == tenant_id,
+            TokenUsageLog.timestamp >= today_start,
+            TokenUsageLog.task_type.like("agent:%"),
+        )
+        .group_by(TokenUsageLog.task_type)
+        .all()
+    )
+    usage_map = {
+        r.task_type: (int(r.tokens or 0), float(r.cost or 0.0))
+        for r in usage_rows
+    }
+
+    result = []
+    for row in rows:
+        tokens_today, cost_today = usage_map.get(f"agent:{row.agent_name}", (0, 0.0))
+        result.append(serialize_swarm_agent(row, tokens_today=tokens_today, cost_usd_today=cost_today))
+    return result
+
+
+def update_swarm_agent(
+    db: Session,
+    tenant_id: str,
+    agent_name: str,
+    is_enabled: Optional[bool] = None,
+    cron_expr: Optional[str] = None,
+    timezone_name: Optional[str] = None,
+    settings_patch: Optional[Dict[str, Any]] = None,
+) -> AgentWorkerConfig:
+    """Validates and updates a Swarm agent's config, enforcing the 15-minute cron floor."""
+    from core.cron_utils import validate_and_preview_cron, compute_next_run_utc
+
+    if agent_name not in SWARM_AGENT_META:
+        raise ValueError(f"Unknown swarm agent: {agent_name}")
+
+    ensure_default_swarm_agents(db, tenant_id)
+    row = (
+        db.query(AgentWorkerConfig)
+        .filter(
+            AgentWorkerConfig.tenant_id == tenant_id,
+            AgentWorkerConfig.agent_name == agent_name,
+        )
+        .first()
+    )
+    if not row:
+        raise ValueError(f"Swarm agent not found: {agent_name}")
+
+    target_tz = (timezone_name or row.timezone or "UTC").strip()
+    target_cron = (cron_expr if cron_expr is not None else row.cron_expr).strip()
+
+    if cron_expr is not None or timezone_name is not None:
+        preview = validate_and_preview_cron(target_cron, target_tz)
+        if not preview["valid"]:
+            raise ValueError(preview["error"] or "Invalid cron expression")
+        row.cron_expr = target_cron
+        row.timezone = preview["timezone"]
+
+    if settings_patch is not None:
+        current_settings = dict(SWARM_AGENT_META[agent_name].get("default_settings", {}))
+        current_settings.update(_parse_json_safe(row.settings_json, {}))
+        current_settings.update(settings_patch)
+        if "vip_accounts" in current_settings and isinstance(current_settings["vip_accounts"], list):
+            cleaned_vips = []
+            for h in current_settings["vip_accounts"]:
+                s = str(h or "").strip().lstrip("@")
+                if s and s.lower() not in [c.lower() for c in cleaned_vips]:
+                    cleaned_vips.append(s[:40])
+            current_settings["vip_accounts"] = cleaned_vips[:25]
+        row.settings_json = json.dumps(current_settings)
+
+    if is_enabled is not None:
+        row.is_enabled = bool(is_enabled)
+
+    if row.is_enabled:
+        if row.status == "paused":
+            row.status = "idle"
+        row.next_run_at = compute_next_run_utc(row.cron_expr, row.timezone)
+    else:
+        row.status = "paused"
+        row.next_run_at = None
+
+    row.updated_at = datetime.utcnow()
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def get_due_swarm_agents(
+    db: Session,
+    now_utc: Optional[datetime] = None,
+    limit: int = 25,
+) -> List[AgentWorkerConfig]:
+    """Returns enabled Swarm agents whose next_run_at is due."""
+    now = now_utc or datetime.utcnow()
+    return (
+        db.query(AgentWorkerConfig)
+        .filter(
+            AgentWorkerConfig.is_enabled == True,
+            AgentWorkerConfig.status != "running",
+            (AgentWorkerConfig.next_run_at == None) | (AgentWorkerConfig.next_run_at <= now),
+        )
+        .order_by(AgentWorkerConfig.next_run_at.asc())
+        .limit(limit)
+        .all()
+    )
+
+
+def mark_swarm_agent_state(
+    db: Session,
+    tenant_id: str,
+    agent_name: str,
+    status: str,
+    summary: Optional[str] = None,
+    error: Optional[str] = None,
+    increment_run: bool = False,
+) -> Optional[AgentWorkerConfig]:
+    """Updates a Swarm agent's execution state, summary, error, and next_run_at."""
+    from core.cron_utils import compute_next_run_utc
+
+    row = (
+        db.query(AgentWorkerConfig)
+        .filter(
+            AgentWorkerConfig.tenant_id == tenant_id,
+            AgentWorkerConfig.agent_name == agent_name,
+        )
+        .first()
+    )
+    if not row:
+        return None
+
+    now = datetime.utcnow()
+    today_str = now.strftime("%Y-%m-%d")
+    row.status = status
+    if summary is not None:
+        row.last_summary = summary[:600]
+    if error is not None:
+        row.last_error = error[:600]
+    elif status in ("idle", "running"):
+        row.last_error = None
+
+    if increment_run:
+        row.last_run_at = now
+        if row.runs_today_date == today_str:
+            row.runs_today = int(row.runs_today or 0) + 1
+        else:
+            row.runs_today = 1
+            row.runs_today_date = today_str
+        row.next_run_at = compute_next_run_utc(row.cron_expr, row.timezone, base_utc=now) if row.is_enabled else None
+
+    row.updated_at = now
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def serialize_knowledge_entry(row: KnowledgeEntry) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "source_agent": row.source_agent,
+        "topic": row.topic,
+        "summary": row.summary,
+        "key_facts": _parse_json_safe(row.key_facts_json, []),
+        "source_url": row.source_url,
+        "suggested_query": row.suggested_query,
+        "relevance_score": int(row.relevance_score or 0),
+        "is_pinned": bool(row.is_pinned),
+        "used_by_postman": bool(row.used_by_postman),
+        "created_at": row.created_at,
+        "expires_at": row.expires_at,
+    }
+
+
+def list_knowledge_entries(
+    db: Session,
+    tenant_id: str,
+    limit: int = 50,
+    include_used: bool = True,
+) -> List[Dict[str, Any]]:
+    q = db.query(KnowledgeEntry).filter(KnowledgeEntry.tenant_id == tenant_id)
+    if not include_used:
+        q = q.filter(KnowledgeEntry.used_by_postman == False)
+    rows = (
+        q.order_by(
+            KnowledgeEntry.is_pinned.desc(),
+            KnowledgeEntry.created_at.desc(),
+        )
+        .limit(min(max(limit, 1), 100))
+        .all()
+    )
+    return [serialize_knowledge_entry(r) for r in rows]
+
+
+def get_fresh_knowledge_for_postman(
+    db: Session,
+    tenant_id: str,
+    limit: int = 5,
+) -> List[KnowledgeEntry]:
+    """Returns pinned or fresh unused Knowledge Repo entries for Postman to draft from."""
+    now = datetime.utcnow()
+    return (
+        db.query(KnowledgeEntry)
+        .filter(
+            KnowledgeEntry.tenant_id == tenant_id,
+            (KnowledgeEntry.is_pinned == True) | (KnowledgeEntry.used_by_postman == False),
+            (KnowledgeEntry.expires_at == None) | (KnowledgeEntry.expires_at >= now) | (KnowledgeEntry.is_pinned == True),
+        )
+        .order_by(
+            KnowledgeEntry.is_pinned.desc(),
+            KnowledgeEntry.relevance_score.desc(),
+            KnowledgeEntry.created_at.desc(),
+        )
+        .limit(limit)
+        .all()
+    )
+
+
+def create_knowledge_entry(
+    db: Session,
+    tenant_id: str,
+    topic: str,
+    summary: str,
+    key_facts: Optional[List[str]] = None,
+    source_agent: str = "scout",
+    source_url: Optional[str] = None,
+    suggested_query: Optional[str] = None,
+    relevance_score: int = 80,
+    is_pinned: bool = False,
+    ttl_hours: int = 72,
+) -> KnowledgeEntry:
+    now = datetime.utcnow()
+    entry = KnowledgeEntry(
+        tenant_id=tenant_id,
+        source_agent=source_agent,
+        topic=topic.strip()[:160],
+        summary=summary.strip()[:2000],
+        key_facts_json=json.dumps([str(f).strip()[:240] for f in (key_facts or []) if str(f).strip()][:8]),
+        source_url=(source_url.strip()[:512] if source_url else None),
+        suggested_query=(suggested_query.strip()[:256] if suggested_query else None),
+        relevance_score=max(0, min(100, int(relevance_score))),
+        is_pinned=bool(is_pinned),
+        used_by_postman=False,
+        created_at=now,
+        expires_at=now + timedelta(hours=ttl_hours) if ttl_hours and not is_pinned else None,
+    )
+    db.add(entry)
+    db.commit()
+    db.refresh(entry)
+    return entry
+
+
+def update_knowledge_entry(
+    db: Session,
+    tenant_id: str,
+    entry_id: int,
+    topic: Optional[str] = None,
+    summary: Optional[str] = None,
+    key_facts: Optional[List[str]] = None,
+    is_pinned: Optional[bool] = None,
+    used_by_postman: Optional[bool] = None,
+) -> Optional[KnowledgeEntry]:
+    entry = (
+        db.query(KnowledgeEntry)
+        .filter(KnowledgeEntry.tenant_id == tenant_id, KnowledgeEntry.id == entry_id)
+        .first()
+    )
+    if not entry:
+        return None
+    if topic is not None:
+        entry.topic = topic.strip()[:160]
+    if summary is not None:
+        entry.summary = summary.strip()[:2000]
+    if key_facts is not None:
+        entry.key_facts_json = json.dumps([str(f).strip()[:240] for f in key_facts if str(f).strip()][:8])
+    if is_pinned is not None:
+        entry.is_pinned = bool(is_pinned)
+        if entry.is_pinned:
+            entry.expires_at = None
+    if used_by_postman is not None:
+        entry.used_by_postman = bool(used_by_postman)
+    db.commit()
+    db.refresh(entry)
+    return entry
+
+
+def delete_knowledge_entry(db: Session, tenant_id: str, entry_id: int) -> bool:
+    entry = (
+        db.query(KnowledgeEntry)
+        .filter(KnowledgeEntry.tenant_id == tenant_id, KnowledgeEntry.id == entry_id)
+        .first()
+    )
+    if not entry:
+        return False
+    db.delete(entry)
+    db.commit()
+    return True
+
+
+def mark_knowledge_used_by_postman(db: Session, tenant_id: str, entry_ids: Iterable[int]) -> int:
+    ids = [int(i) for i in entry_ids if i is not None]
+    if not ids:
+        return 0
+    updated = (
+        db.query(KnowledgeEntry)
+        .filter(
+            KnowledgeEntry.tenant_id == tenant_id,
+            KnowledgeEntry.id.in_(ids),
+        )
+        .update({KnowledgeEntry.used_by_postman: True}, synchronize_session=False)
+    )
+    db.commit()
+    return int(updated or 0)
+
 
 

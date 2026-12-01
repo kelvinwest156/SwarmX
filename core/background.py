@@ -1368,3 +1368,56 @@ async def background_automation_loop():
         except Exception as e:
             logger.error(f"Unexpected error in background worker loop: {e}", exc_info=True)
             await asyncio.sleep(15)
+
+
+async def swarm_cron_scheduler_loop():
+    """
+    Lightweight 15-second cron scheduler for the 5 per-tenant Swarm specialist agents.
+    Checks due enabled `AgentWorkerConfig` rows, verifies global pause + tenant subscription,
+    and executes each due agent via `services.swarm_agents.run_swarm_agent`.
+    """
+    from database import get_due_swarm_agents, is_tenant_subscription_active
+    from services.swarm_agents import run_swarm_agent
+
+    logger.info("Swarm cron scheduler loop started.")
+    await asyncio.sleep(5)
+    while True:
+        try:
+            def _fetch_due_jobs():
+                db = SessionLocal()
+                try:
+                    ps = get_platform_settings(db)
+                    if ps and getattr(ps, "global_pause_bots", False):
+                        return []
+                    due_rows = get_due_swarm_agents(db, limit=20)
+                    jobs = []
+                    for r in due_rows:
+                        cfg = get_agent_config(db, tenant_id=r.tenant_id)
+                        if getattr(cfg, "is_suspended", False):
+                            continue
+                        sub_ok, _ = is_tenant_subscription_active(cfg)
+                        if not sub_ok:
+                            continue
+                        jobs.append((r.tenant_id, r.agent_name))
+                    return jobs
+                finally:
+                    db.close()
+
+            due_jobs = await asyncio.to_thread(_fetch_due_jobs)
+            for tid, agent_name in due_jobs:
+                if state.is_manual_login(tid):
+                    continue
+                tok = state.set_log_tenant_context(tid)
+                try:
+                    await run_swarm_agent(tenant_id=tid, agent_name=agent_name, manual=False)
+                except Exception as exc:
+                    logger.error(f"Swarm cron job {agent_name} failed for {tid}: {exc}", exc_info=True)
+                finally:
+                    state.reset_log_tenant_context(tok)
+
+            await asyncio.sleep(15)
+        except asyncio.CancelledError:
+            break
+        except Exception as e:
+            logger.error(f"Unexpected error in swarm_cron_scheduler_loop: {e}", exc_info=True)
+            await asyncio.sleep(15)

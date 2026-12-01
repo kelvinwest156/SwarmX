@@ -928,3 +928,220 @@ async def post_thread_action(
         err = str(e)
         logger.error(f"Failed to publish thread: {e}", exc_info=True)
         return False, err, curr_mouse
+
+
+async def scrape_own_post_replies_action(
+    page: Page,
+    own_handle: str,
+    limit: int = 6,
+) -> List[Dict[str, Any]]:
+    """
+    Scrapes recent replies/mentions to the user's own posts from x.com/notifications/mentions.
+    Filters out the user's own tweets so Reply Guy only responds to other people.
+    """
+    clean_own = (own_handle or "").strip().lstrip("@").lower()
+    if not clean_own:
+        return []
+
+    results: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    try:
+        await page.goto("https://x.com/notifications/mentions", wait_until="domcontentloaded", timeout=30000)
+        try:
+            await page.wait_for_selector('article[data-testid="tweet"]', timeout=12000)
+        except Exception:
+            return []
+
+        await asyncio.sleep(random.uniform(1.2, 2.2))
+        articles = await page.query_selector_all('article[data-testid="tweet"]')
+        for article in articles:
+            if len(results) >= limit:
+                break
+            try:
+                text_el = await article.query_selector('[data-testid="tweetText"]')
+                tweet_text = (await text_el.inner_text()).strip() if text_el else ""
+                if not tweet_text:
+                    continue
+
+                link_el = await article.query_selector('a[href*="/status/"]')
+                href = await link_el.get_attribute("href") if link_el else ""
+                if not href or "/status/" not in href:
+                    continue
+
+                parts = href.strip("/").split("/")
+                author = parts[0] if len(parts) >= 3 else ""
+                tweet_id = parts[2].split("?")[0] if len(parts) >= 3 else ""
+                if not tweet_id or tweet_id in seen_ids:
+                    continue
+                if author.lower() == clean_own:
+                    continue
+
+                seen_ids.add(tweet_id)
+                results.append(
+                    {
+                        "id": tweet_id,
+                        "author": f"@{author}" if author and not author.startswith("@") else author,
+                        "text": tweet_text,
+                        "url": f"https://x.com/{author}/status/{tweet_id}",
+                        "parent_context": f"Reply/mention to @{clean_own}",
+                    }
+                )
+            except Exception:
+                continue
+    except Exception as e:
+        logger.warning(f"scrape_own_post_replies_action error: {e}")
+    return results
+
+
+async def scrape_vip_tweets_action(
+    page: Page,
+    vip_handles: List[str],
+    limit: int = 6,
+) -> List[Dict[str, Any]]:
+    """
+    Scrapes recent original tweets from up to 3 VIP accounts for Curator.
+    """
+    cleaned = [str(h or "").strip().lstrip("@") for h in (vip_handles or []) if str(h or "").strip()]
+    if not cleaned:
+        return []
+
+    sample_handles = cleaned[:3]
+    per_handle_limit = max(1, (limit + len(sample_handles) - 1) // len(sample_handles))
+    results: List[Dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    for handle in sample_handles:
+        if len(results) >= limit:
+            break
+        try:
+            await page.goto(f"https://x.com/{handle}", wait_until="domcontentloaded", timeout=25000)
+            try:
+                await page.wait_for_selector('article[data-testid="tweet"]', timeout=10000)
+            except Exception:
+                continue
+            await asyncio.sleep(random.uniform(1.0, 1.8))
+
+            articles = await page.query_selector_all('article[data-testid="tweet"]')
+            taken = 0
+            for article in articles:
+                if taken >= per_handle_limit or len(results) >= limit:
+                    break
+                try:
+                    text_el = await article.query_selector('[data-testid="tweetText"]')
+                    tweet_text = (await text_el.inner_text()).strip() if text_el else ""
+                    if not tweet_text:
+                        continue
+
+                    link_el = await article.query_selector('a[href*="/status/"]')
+                    href = await link_el.get_attribute("href") if link_el else ""
+                    if not href or "/status/" not in href:
+                        continue
+
+                    parts = href.strip("/").split("/")
+                    author = parts[0] if len(parts) >= 3 else handle
+                    tweet_id = parts[2].split("?")[0] if len(parts) >= 3 else ""
+                    if not tweet_id or tweet_id in seen_ids:
+                        continue
+
+                    seen_ids.add(tweet_id)
+                    taken += 1
+                    results.append(
+                        {
+                            "id": tweet_id,
+                            "author": f"@{author}" if author and not author.startswith("@") else author,
+                            "text": tweet_text,
+                            "url": f"https://x.com/{author}/status/{tweet_id}",
+                        }
+                    )
+                except Exception:
+                    continue
+        except Exception as e:
+            logger.debug(f"scrape_vip_tweets_action notice for @{handle}: {e}")
+            continue
+    return results
+
+
+async def like_or_repost_action(
+    page: Page,
+    tweet_url: str,
+    do_like: bool = True,
+    do_repost: bool = False,
+    quote_text: Optional[str] = None,
+    mouse_pos: tuple[float, float] = (500.0, 500.0),
+) -> tuple[bool, Optional[str], tuple[float, float]]:
+    """
+    Navigates to a tweet URL and performs humanized Like, Repost, or Quote-Tweet actions.
+    """
+    curr_mouse = mouse_pos
+    try:
+        if not tweet_url:
+            return False, "Missing tweet URL for curation action.", curr_mouse
+
+        await page.goto(tweet_url, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_selector('article[data-testid="tweet"]', timeout=12000)
+        await asyncio.sleep(random.uniform(1.0, 2.0))
+
+        primary_article = await page.query_selector('article[data-testid="tweet"]')
+        if not primary_article:
+            return False, "Target tweet article not found on page.", curr_mouse
+
+        if do_like:
+            like_btn = await primary_article.query_selector('[data-testid="like"]')
+            if like_btn:
+                curr_mouse = await stealth.human_click(page, like_btn, curr_mouse)
+                await asyncio.sleep(random.uniform(0.5, 1.1))
+
+        if quote_text and quote_text.strip():
+            rt_btn = await primary_article.query_selector('[data-testid="retweet"]')
+            if not rt_btn:
+                return False, "Repost/Quote menu button not found.", curr_mouse
+            curr_mouse = await stealth.human_click(page, rt_btn, curr_mouse)
+            await asyncio.sleep(random.uniform(0.4, 0.8))
+
+            quote_item = await page.query_selector('a[href*="/compose/post"], [role="menuitem"]:has-text("Quote")')
+            if not quote_item:
+                return False, "Quote menu item not found.", curr_mouse
+            curr_mouse = await stealth.human_click(page, quote_item, curr_mouse)
+            await asyncio.sleep(random.uniform(0.6, 1.1))
+
+            composer = await page.wait_for_selector('[data-testid="tweetTextarea_0"]', timeout=10000)
+            if not composer:
+                return False, "Quote composer textarea not found.", curr_mouse
+            curr_mouse = await stealth.human_click(page, composer, curr_mouse)
+            await stealth.human_type(page, composer, quote_text.strip())
+            await asyncio.sleep(random.uniform(0.4, 0.8))
+
+            submit_selectors = ['[data-testid="tweetButton"]', '[data-testid="tweetButtonInline"]']
+            submit_btn = None
+            for sel in submit_selectors:
+                btn = await page.query_selector(sel)
+                if btn and await btn.is_visible():
+                    submit_btn = btn
+                    break
+            if not submit_btn:
+                return False, "Quote submit button not found.", curr_mouse
+
+            ok, err, curr_mouse = await _submit_and_verify_tweet(
+                page=page,
+                submit_btn=submit_btn,
+                curr_mouse=curr_mouse,
+                composer_selector='[data-testid="tweetTextarea_0"]',
+                submit_selectors=submit_selectors,
+            )
+            return ok, err, curr_mouse
+
+        if do_repost:
+            rt_btn = await primary_article.query_selector('[data-testid="retweet"]')
+            if rt_btn:
+                curr_mouse = await stealth.human_click(page, rt_btn, curr_mouse)
+                await asyncio.sleep(random.uniform(0.4, 0.8))
+                confirm_btn = await page.query_selector('[data-testid="retweetConfirm"]')
+                if confirm_btn:
+                    curr_mouse = await stealth.human_click(page, confirm_btn, curr_mouse)
+                    await asyncio.sleep(random.uniform(0.5, 1.0))
+
+        return True, None, curr_mouse
+    except Exception as e:
+        err = str(e)
+        logger.error(f"like_or_repost_action failed: {e}", exc_info=True)
+        return False, err, curr_mouse

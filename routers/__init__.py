@@ -13,6 +13,7 @@ from routers.system import router as system_router
 from routers.radar import router as radar_router
 from routers.admin import router as admin_router
 from routers.billing import router as billing_router
+from routers.swarm import router as swarm_router
 
 __all__ = [
     "auth_router",
@@ -23,5 +24,6 @@ __all__ = [
     "system_router",
     "radar_router",
     "admin_router",
-    "billing_router"
+    "billing_router",
+    "swarm_router",
 ]

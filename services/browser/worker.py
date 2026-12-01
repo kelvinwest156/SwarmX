@@ -838,6 +838,48 @@ class XBrowserWorker:
             self.last_error = err
             return ok
 
+    async def scrape_own_post_replies(self, own_handle: str, limit: int = 6) -> List[Dict[str, Any]]:
+        """Scrapes recent replies/mentions to the user's own posts for Reply Guy."""
+        async with self._lock:
+            self.last_used_at = time.time()
+            page = await self._get_page_internal()
+            items = await actions.scrape_own_post_replies_action(page, own_handle=own_handle, limit=limit)
+            self.last_used_at = time.time()
+            return items
+
+    async def scrape_vip_tweets(self, vip_handles: List[str], limit: int = 6) -> List[Dict[str, Any]]:
+        """Scrapes recent tweets from VIP accounts for Curator."""
+        async with self._lock:
+            self.last_used_at = time.time()
+            page = await self._get_page_internal()
+            items = await actions.scrape_vip_tweets_action(page, vip_handles=vip_handles, limit=limit)
+            self.last_used_at = time.time()
+            return items
+
+    async def curate_tweet(
+        self,
+        tweet_url: str,
+        do_like: bool = True,
+        do_repost: bool = False,
+        quote_text: Optional[str] = None,
+    ) -> bool:
+        """Executes a humanized Like, Repost, or Quote-Tweet on a target tweet."""
+        async with self._lock:
+            self.last_used_at = time.time()
+            page = await self._get_page_internal()
+            ok, err, new_mouse = await actions.like_or_repost_action(
+                page=page,
+                tweet_url=tweet_url,
+                do_like=do_like,
+                do_repost=do_repost,
+                quote_text=quote_text,
+                mouse_pos=(self._mouse_x, self._mouse_y),
+            )
+            self.last_used_at = time.time()
+            self._mouse_x, self._mouse_y = new_mouse
+            self.last_error = err
+            return ok
+
     async def execute_tweet_action(
         self,
         action_type: str,
@@ -846,12 +888,18 @@ class XBrowserWorker:
         tweet_url: Optional[str] = None,
         should_like: Optional[bool] = None
     ) -> bool:
-        """Unified dispatcher for replies, original posts, and multi-post threads."""
+        """Unified dispatcher for replies, original posts, threads, likes, reposts, and quote-tweets."""
         self.last_error = None
         if action_type == "thread":
             return await self.post_thread(text)
         elif action_type == "post":
             return await self.post_original(text)
+        elif action_type == "like":
+            return await self.curate_tweet(tweet_url or "", do_like=True, do_repost=False)
+        elif action_type == "repost":
+            return await self.curate_tweet(tweet_url or "", do_like=True, do_repost=True)
+        elif action_type == "quote":
+            return await self.curate_tweet(tweet_url or "", do_like=True, do_repost=False, quote_text=text)
         else:
             return await self.post_reply(tweet_id, text, tweet_url, should_like=should_like)
 

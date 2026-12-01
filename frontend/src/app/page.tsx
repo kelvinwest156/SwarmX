@@ -3,6 +3,7 @@
 import React, { useEffect, useState, useCallback, useRef } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import {
+  Bot,
   LayoutDashboard,
   Inbox,
   History as HistoryIcon,
@@ -33,6 +34,7 @@ import {
   Menu,
 } from "lucide-react";
 import AnalyticsView, { AnalyticsData } from "@/components/AnalyticsView";
+import SwarmBoardView from "@/components/SwarmBoardView";
 import AuthView from "@/components/AuthView";
 import LandingView from "@/components/LandingView";
 import ConnectAccountModal from "@/components/ConnectAccountModal";
@@ -105,10 +107,11 @@ interface TweetItem {
   timestamp: string;
 }
 
-type NavTab = "dashboard" | "queue" | "history" | "settings";
+type NavTab = "dashboard" | "swarm" | "queue" | "history" | "settings";
 
 const NAV: Array<{ id: NavTab; label: string; icon: React.ElementType }> = [
   { id: "dashboard", label: "Dashboard", icon: LayoutDashboard },
+  { id: "swarm", label: "Swarm", icon: Bot },
   { id: "queue", label: "Queue", icon: Inbox },
   { id: "history", label: "History", icon: HistoryIcon },
   { id: "settings", label: "Settings", icon: Sliders },
@@ -2264,6 +2267,10 @@ export default function HomePage() {
                   </button>
                 </section>
               </div>
+            )}
+
+            {tab === "swarm" && (
+              <SwarmBoardView apiFetch={apiFetch} notify={(msg, type) => notify(msg, type === "err")} />
             )}
           </motion.div>
         </AnimatePresence>
