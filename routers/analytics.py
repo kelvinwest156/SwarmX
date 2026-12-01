@@ -42,6 +42,7 @@ from database import (
     get_recent_tweets,
 )
 from core.dependencies import get_current_tenant, get_current_user
+from core.security import has_valid_x_auth_cookie, can_launch_headful_browser
 import core.state as state
 from ai_engine import generate_strategy_brief
 from services.plans import is_subscription_valid
@@ -73,10 +74,24 @@ def _parse_metric_numbers(metrics_str: Optional[str]) -> Dict[str, int]:
     return {"likes": likes, "replies": replies}
 
 
+def _file_has_valid_auth_cookie(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return has_valid_x_auth_cookie(f.read())
+    except Exception:
+        return False
+
+
 def _restore_cookies_if_missing(worker, config: AgentConfig, tenant_id: str) -> Optional[str]:
-    """Restores decrypted cookies from DB to worker backup file with 0o600 permissions."""
+    """Restores decrypted cookies from DB to worker backup ONLY if they contain a valid X auth_token."""
     decrypted_cookies = get_decrypted_cookies_json(config)
-    if not os.path.isfile(worker.cookies_backup_path) and decrypted_cookies:
+    if (
+        not os.path.isfile(worker.cookies_backup_path)
+        and decrypted_cookies
+        and has_valid_x_auth_cookie(decrypted_cookies)
+    ):
         try:
             db_cookies = json.loads(decrypted_cookies)
             if isinstance(db_cookies, list) and db_cookies:
@@ -92,18 +107,12 @@ def _restore_cookies_if_missing(worker, config: AgentConfig, tenant_id: str) -> 
                 )
         except Exception:
             pass
-    return decrypted_cookies
+    return decrypted_cookies if has_valid_x_auth_cookie(decrypted_cookies) else None
 
 
 def _mask_api_key(config: AgentConfig) -> str:
-    """Masks tenant decrypted personal API key, falling back to server env only if unset."""
-    current_key = (
-        get_decrypted_api_key(config)
-        or os.getenv("DEEPSEEK_API_KEY")
-        or os.getenv("GEMINI_API_KEY")
-        or os.getenv("GOOGLE_API_KEY")
-        or ""
-    )
+    """Masks ONLY the tenant's own decrypted personal BYOK API key (never exposes server .env keys)."""
+    current_key = (get_decrypted_api_key(config) or "").strip()
     if not current_key:
         return ""
     if len(current_key) > 8:
@@ -144,14 +153,17 @@ def _build_status_response(
 
     decrypted_cookies = _restore_cookies_if_missing(worker, config, tenant_id)
     has_saved_session = (
-        os.path.isfile(worker.cookies_backup_path)
-        and not os.path.isfile(os.path.join(worker.profile_dir, ".disconnected"))
+        not os.path.isfile(os.path.join(worker.profile_dir, ".disconnected"))
+        and _file_has_valid_auth_cookie(worker.cookies_backup_path)
     )
-    tenant_logged_in = (
+    has_valid_auth = has_saved_session or bool(decrypted_cookies)
+    tenant_logged_in = has_valid_auth and (
         state.tenant_login_states.get(tenant_id, False)
         or bool(worker.logged_in_username)
         or bool(config.linked_username)
-    ) and (has_saved_session or bool(decrypted_cookies))
+        or has_saved_session
+    )
+    resolved_linked = (worker.logged_in_username or config.linked_username) if tenant_logged_in else None
 
     active_query = state.get_active_search_query(tenant_id) or config.search_query or "Home Timeline"
     tenant_recent_logs = state.get_tenant_logs(tenant_id, 25)
@@ -178,7 +190,8 @@ def _build_status_response(
         scheduled_count=stats["scheduled"],
         browser_connected=worker.is_running,
         is_logged_in=tenant_logged_in,
-        linked_username=worker.logged_in_username or config.linked_username,
+        supports_interactive_browser=can_launch_headful_browser(),
+        linked_username=resolved_linked,
         pending_approvals_count=stats["pending_approvals"],
         total_processed_count=stats["total_processed"],
         selected_model=config.selected_model or "auto",

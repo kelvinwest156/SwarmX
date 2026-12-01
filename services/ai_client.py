@@ -22,8 +22,31 @@ def _scrub(text: Any) -> str:
     from core.security import scrub_secrets as _sec_scrub
     return _sec_scrub(text)
 
-# Cache for the last known responsive Gemini model to avoid re-probing on every cycle
+# Per-tenant bounded LRU cache for last known responsive Gemini model (prevents cross-tenant BYOK leakage)
 _last_working_gemini_model: Optional[str] = None
+_MAX_MODEL_CACHE = 128
+_tenant_working_gemini_models: "OrderedDict[str, str]" = OrderedDict()
+_model_cache_lock = threading.Lock()
+
+
+def get_cached_working_gemini_model(tenant_id: Optional[str] = "default") -> Optional[str]:
+    eff_tid = (tenant_id or "default").strip() or "default"
+    with _model_cache_lock:
+        val = _tenant_working_gemini_models.get(eff_tid)
+        if val:
+            _tenant_working_gemini_models.move_to_end(eff_tid)
+        return val
+
+
+def set_cached_working_gemini_model(tenant_id: Optional[str], model_name: Optional[str]) -> None:
+    if not model_name:
+        return
+    eff_tid = (tenant_id or "default").strip() or "default"
+    with _model_cache_lock:
+        _tenant_working_gemini_models[eff_tid] = model_name
+        _tenant_working_gemini_models.move_to_end(eff_tid)
+        while len(_tenant_working_gemini_models) > _MAX_MODEL_CACHE:
+            _tenant_working_gemini_models.popitem(last=False)
 
 # Bounded LRU cache for HTTP/SDK clients keyed by (provider, key_hash)
 _MAX_CLIENT_CACHE = 32

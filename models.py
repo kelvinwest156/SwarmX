@@ -414,6 +414,7 @@ class AgentStatusResponse(BaseModel):
     scheduled_count: int
     browser_connected: bool
     is_logged_in: bool
+    supports_interactive_browser: bool = True
     linked_username: Optional[str] = None
     pending_approvals_count: int
     total_processed_count: int

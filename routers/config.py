@@ -22,14 +22,8 @@ router = APIRouter(tags=["config"])
 
 
 def _mask_tenant_or_env_key(cfg: AgentConfig) -> str:
-    """Masks the tenant's decrypted personal key, falling back to server env only if unset."""
-    current_key = (
-        get_decrypted_api_key(cfg)
-        or os.getenv("DEEPSEEK_API_KEY")
-        or os.getenv("GEMINI_API_KEY")
-        or os.getenv("GOOGLE_API_KEY")
-        or ""
-    )
+    """Masks ONLY the tenant's own decrypted personal BYOK API key (never exposes server .env keys)."""
+    current_key = (get_decrypted_api_key(cfg) or "").strip()
     if not current_key:
         return ""
     if len(current_key) > 8:

@@ -397,6 +397,58 @@ def sanitize_x_cookies(
     return sanitized
 
 
+def has_valid_x_auth_cookie(cookies_raw_or_list: Any) -> bool:
+    """
+    Returns True ONLY when the supplied cookie list or JSON string contains a real
+    X/Twitter `auth_token` cookie (length >= 15) on an allowed X domain.
+    Rejects guest-only cookies (guest_id, __cf_bm, personalization_id, etc.).
+    """
+    if not cookies_raw_or_list:
+        return False
+    items = cookies_raw_or_list
+    if isinstance(items, str):
+        raw = items.strip()
+        if not raw:
+            return False
+        try:
+            import json
+            items = json.loads(raw)
+        except Exception:
+            return False
+    if not isinstance(items, list):
+        return False
+
+    for c in items:
+        if not isinstance(c, dict):
+            continue
+        name = str(c.get("name") or "").strip()
+        if name != "auth_token":
+            continue
+        val = str(c.get("value") or "").strip()
+        if len(val) < 15:
+            continue
+        domain = str(c.get("domain") or ".x.com").strip().lower()
+        if domain in ALLOWED_X_COOKIE_DOMAINS:
+            return True
+    return False
+
+
+def can_launch_headful_browser() -> bool:
+    """
+    Returns True only when the server runs on a local desktop capable of showing an
+    interactive Chromium window to the user. Always False on Railway/Render or headless Linux.
+    """
+    if (
+        os.getenv("RAILWAY_ENVIRONMENT")
+        or os.getenv("RAILWAY_PROJECT_ID")
+        or os.getenv("RENDER")
+    ):
+        return False
+    if os.name != "nt" and not (os.getenv("DISPLAY") or "").strip():
+        return False
+    return True
+
+
 def deterministic_profile_dirname(tenant_id: str) -> str:
     """Produces a collision-free filesystem directory name for a tenant profile."""
     clean = (tenant_id or "default").strip()

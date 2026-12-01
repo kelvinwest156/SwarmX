@@ -39,6 +39,15 @@ from core.security import (
     decrypt_secret,
 )
 
+# Ensure .env is loaded before reading DATABASE_URL / AUTH_SECRET_KEY (override=False preserves test env vars)
+try:
+    from dotenv import load_dotenv as _load_dotenv
+    _env_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
+    if os.path.isfile(_env_path):
+        _load_dotenv(_env_path, override=False)
+except Exception:
+    pass
+
 AUTH_SECRET_KEY = get_master_secret()
 
 DB_FILE = os.getenv("DATABASE_URL", "sqlite:///./vibebot.db")

@@ -52,14 +52,19 @@ from ai_engine import (
 )
 from models import AgentConfig, ProcessedTweet
 from core.web_scout import scout_and_rank_topics, generate_draft_from_web_topic
+from core.security import has_valid_x_auth_cookie
 import core.state as state
 
 logger = logging.getLogger("x_vibebot.background")
 
 
 def _restore_worker_cookies(worker, cookies_json_val: Optional[str], tenant_id: str) -> None:
-    """Writes decrypted cookies to the worker's profile backup with strict 0o600 permissions."""
-    if not os.path.isfile(worker.cookies_backup_path) and cookies_json_val:
+    """Writes decrypted cookies to the worker's profile backup ONLY if they include a valid auth_token."""
+    if (
+        not os.path.isfile(worker.cookies_backup_path)
+        and cookies_json_val
+        and has_valid_x_auth_cookie(cookies_json_val)
+    ):
         try:
             saved_cookies = json.loads(cookies_json_val)
             if isinstance(saved_cookies, list) and saved_cookies:

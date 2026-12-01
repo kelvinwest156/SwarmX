@@ -22,6 +22,7 @@ from database import get_agent_config
 from core.security import (
     encrypt_secret,
     scrub_secrets,
+    has_valid_x_auth_cookie,
     deterministic_profile_dirname,
 )
 
@@ -125,8 +126,8 @@ else:
 # Persistent profile root honors persistent cloud volume (e.g. /data/browser_profiles on Railway/Render)
 PROFILE_ROOT_DIR = os.path.dirname(DEFAULT_PROFILE_DIR)
 
-browser_worker = XBrowserWorker(profile_dir=DEFAULT_PROFILE_DIR, headless=HEADLESS, tenant_id="default")
-tenant_workers: Dict[str, XBrowserWorker] = {"default": browser_worker}
+browser_worker: Optional[XBrowserWorker] = None
+tenant_workers: Dict[str, XBrowserWorker] = {}
 _worker_registry_lock = threading.Lock()
 
 # Per-tenant isolated coordination state
@@ -303,7 +304,7 @@ def sync_detected_username(
         try:
             with open(w.cookies_backup_path, "r", encoding="utf-8") as f:
                 c_data = f.read()
-            if c_data and len(c_data) > 10:
+            if c_data and has_valid_x_auth_cookie(c_data):
                 from database import get_decrypted_cookies_json
                 current_plain = get_decrypted_cookies_json(cfg)
                 if c_data != current_plain or not (getattr(cfg, "cookies_json", "") or "").startswith("enc::"):

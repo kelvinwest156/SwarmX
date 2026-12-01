@@ -22,7 +22,13 @@ from database import (
     get_decrypted_api_key,
 )
 from core.dependencies import get_current_tenant, require_active_tenant_config
-from core.security import sanitize_x_cookies, encrypt_secret, scrub_secrets
+from core.security import (
+    sanitize_x_cookies,
+    has_valid_x_auth_cookie,
+    can_launch_headful_browser,
+    encrypt_secret,
+    scrub_secrets,
+)
 import core.state as state
 
 logger = logging.getLogger("x_vibebot.browser")
@@ -206,28 +212,32 @@ async def trigger_scrape_now(
 @router.post("/api/browser/launch-login")
 @router.post("/api/login-browser")
 async def launch_headful_login(tenant_id: str = Depends(get_current_tenant)):
-    """Launches an interactive browser window for manual X login."""
+    """Launches a fresh, clean interactive browser window for manual X login (desktop only)."""
+    if not can_launch_headful_browser():
+        raise HTTPException(
+            status_code=400,
+            detail="Interactive sign-in windows require a local desktop. Switch to 'Session Token (Cloud)' to connect your X account.",
+        )
+
     try:
         worker = state.get_tenant_browser_worker(tenant_id)
         worker._tenant_id = tenant_id
 
         await _cancel_worker_login_watcher(worker)
         state.set_manual_login(tenant_id, True)
-
-        marker_path = os.path.join(worker.profile_dir, ".disconnected")
-        if await asyncio.to_thread(os.path.isfile, marker_path):
-            try:
-                await asyncio.to_thread(os.remove, marker_path)
-            except Exception:
-                pass
+        state.tenant_login_states[tenant_id] = False
+        if tenant_id == "default":
+            state.is_session_logged_in = False
 
         await worker.open_headful_for_login()
 
         return {
             "status": "browser_opened",
-            "open_url": "https://x.com/login",
-            "message": "X login window opened. Sign into X, then return here and click 'Verify Connection'.",
+            "open_url": "https://x.com/i/flow/login",
+            "message": "Clean private Chromium window opened. Sign into your X account — X-VibeBot will verify and close it automatically once done.",
         }
+    except HTTPException:
+        raise
     except Exception as e:
         state.set_manual_login(tenant_id, False)
         logger.warning(f"Failed to launch login browser for tenant '{tenant_id}': {_sanitize_error_message(e)}")
@@ -248,32 +258,57 @@ async def release_browser_profile(tenant_id: str = Depends(get_current_tenant)):
     return {"status": "released"}
 
 
+def _profile_has_valid_auth_backup(path: str) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return has_valid_x_auth_cookie(f.read())
+    except Exception:
+        return False
+
+
 @router.post("/api/browser/check-session")
 async def check_session(
     tenant_id: str = Depends(get_current_tenant),
     db: Session = Depends(get_db),
 ):
     """Checks whether the browser session for the requesting tenant is currently logged into X."""
-    state.set_manual_login(tenant_id, False)
     worker = state.get_tenant_browser_worker(tenant_id)
     worker._tenant_id = tenant_id
 
+    # If the interactive login window is currently open, NEVER hijack/navigate or close it!
+    # Passively wait for `_watch_login_and_autoclose` to confirm login and save auth cookies.
+    if state.is_manual_login(tenant_id) or getattr(worker, "login_window_open", False):
+        has_verified_backup = await asyncio.to_thread(
+            _profile_has_valid_auth_backup, worker.cookies_backup_path
+        )
+        if not has_verified_backup:
+            return {
+                "is_logged_in": False,
+                "login_in_progress": True,
+                "linked_username": None,
+            }
+
+    state.set_manual_login(tenant_id, False)
+
     cfg = get_agent_config(db, tenant_id=tenant_id)
     decrypted_cookies_raw = get_decrypted_cookies_json(cfg)
-    cached_username = cfg.linked_username
     # Release DB transaction before running Playwright network checks
     db.rollback()
 
     logged_in = False
-    has_local_backup = await asyncio.to_thread(os.path.isfile, worker.cookies_backup_path)
+    has_local_backup = await asyncio.to_thread(
+        _profile_has_valid_auth_backup, worker.cookies_backup_path
+    )
 
-    # Cloud persistence: restore decrypted cookies from database if container wiped the local profile
+    # Cloud persistence: restore decrypted cookies from database ONLY if they contain a valid auth_token
     restored_and_verified = False
-    if not has_local_backup and decrypted_cookies_raw:
+    if not has_local_backup and decrypted_cookies_raw and has_valid_x_auth_cookie(decrypted_cookies_raw):
         try:
             db_cookies = json.loads(decrypted_cookies_raw)
             sanitized_db = sanitize_x_cookies(db_cookies) if isinstance(db_cookies, list) else []
-            if sanitized_db:
+            if sanitized_db and has_valid_x_auth_cookie(sanitized_db):
                 logged_in = await asyncio.wait_for(
                     worker.import_cookies(sanitized_db, verify_live=True),
                     timeout=25.0,
@@ -307,10 +342,24 @@ async def check_session(
         db.rollback()
         state.emit_tenant_event(tenant_id, "session_verified", {"linked_username": linked_username})
     else:
-        linked_username = worker.logged_in_username or cached_username or None
+        # Clear stale linked_username / guest-only cookies so disconnected users never show ghost handles
+        cfg = get_agent_config(db, tenant_id=tenant_id)
+        dirty = False
+        if cfg.linked_username:
+            cfg.linked_username = None
+            dirty = True
+        if cfg.cookies_json and not has_valid_x_auth_cookie(get_decrypted_cookies_json(cfg)):
+            cfg.cookies_json = None
+            dirty = True
+        if dirty:
+            db.commit()
+        else:
+            db.rollback()
+        linked_username = None
 
     return {
         "is_logged_in": logged_in,
+        "login_in_progress": False,
         "linked_username": linked_username,
     }
 

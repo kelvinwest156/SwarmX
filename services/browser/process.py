@@ -150,46 +150,13 @@ def _cleanup_posix_singleton_locks(profile_dir: str) -> None:
 
 def get_default_chromium_path() -> Optional[str]:
     """
-    Detects the user's default Chromium-based browser on Windows (e.g. Brave, Chrome, Edge).
-    Returns the executable path, or None to fall back to Playwright's bundled Chromium.
+    Returns an explicit custom browser binary ONLY when `BROWSER_EXECUTABLE_PATH` is set.
+    Otherwise returns None so Playwright always uses its own isolated bundled Chromium
+    instead of colliding with the host user's personal Brave/Chrome/Edge installation.
     """
-    env_browser = os.getenv("BROWSER_EXECUTABLE_PATH")
+    env_browser = (os.getenv("BROWSER_EXECUTABLE_PATH") or "").strip()
     if env_browser and os.path.isfile(env_browser):
         return env_browser
-
-    if os.name == "nt":
-        import winreg
-        try:
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https\UserChoice"
-            ) as key:
-                prog_id, _ = winreg.QueryValueEx(key, "ProgId")
-
-            with winreg.OpenKey(
-                winreg.HKEY_CLASSES_ROOT,
-                rf"{prog_id}\shell\open\command"
-            ) as cmd_key:
-                raw_cmd, _ = winreg.QueryValueEx(cmd_key, "")
-
-            match = re.search(r'"([^"]+)"', raw_cmd)
-            exe_path = match.group(1) if match else raw_cmd.split()[0]
-            if os.path.isfile(exe_path) and any(b in exe_path.lower() for b in ["brave", "chrome", "msedge", "edge"]):
-                return exe_path
-        except Exception:
-            pass
-
-        candidates = [
-            r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe",
-            os.path.expandvars(r"%LOCALAPPDATA%\BraveSoftware\Brave-Browser\Application\brave.exe"),
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
-            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        ]
-        for c in candidates:
-            if os.path.isfile(c):
-                return c
-
     return None
 
 

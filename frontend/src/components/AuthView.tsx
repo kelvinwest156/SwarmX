@@ -26,6 +26,7 @@ import {
   signInWithEmail,
   signUpWithEmail,
   signInWithTwitter,
+  signOutUser,
   resetPasswordForEmail,
   updateUserPassword,
 } from "@/lib/supabase";
@@ -215,9 +216,13 @@ export default function AuthView({
         }
 
         if (typeof window !== "undefined") {
+          try {
+            if (isSupabaseConfigured) await signOutUser();
+          } catch {}
           localStorage.setItem("xvibebot_auth_token", data.token);
           localStorage.setItem("xvibebot_tenant_id", data.tenant_id);
           localStorage.setItem("xvibebot_user_email", data.user.email);
+          localStorage.setItem("xvibebot_auth_provider", "local");
           if (data.user.name) {
             localStorage.setItem("xvibebot_user_name", data.user.name);
           }
@@ -271,6 +276,9 @@ export default function AuthView({
     setFeedback(null);
     try {
       if (isSupabaseConfigured) {
+        if (typeof window !== "undefined") {
+          localStorage.setItem("xvibebot_auth_provider", "supabase");
+        }
         const { error } = await signInWithTwitter();
         if (error) {
           const lower = error.message?.toLowerCase() || "";
@@ -322,9 +330,13 @@ export default function AuthView({
 
       if (res.ok && data.success) {
         if (typeof window !== "undefined") {
+          try {
+            if (isSupabaseConfigured) await signOutUser();
+          } catch {}
           localStorage.setItem("xvibebot_auth_token", data.token);
           localStorage.setItem("xvibebot_tenant_id", data.tenant_id);
           localStorage.setItem("xvibebot_user_email", data.user.email);
+          localStorage.setItem("xvibebot_auth_provider", "local");
           if (data.user.name) {
             localStorage.setItem("xvibebot_user_name", data.user.name);
           }
@@ -348,6 +360,9 @@ export default function AuthView({
         if (mode === "signin") {
           const { user, session, error } = await signInWithEmail(cleanEmail, password);
           if (!error && user && session) {
+            if (typeof window !== "undefined") {
+              localStorage.setItem("xvibebot_auth_provider", "supabase");
+            }
             onAuthenticated?.(
               {
                 uid: user.id,
@@ -364,6 +379,9 @@ export default function AuthView({
           const { user, session, error } = await signUpWithEmail(cleanEmail, password, cleanName);
           if (!error && user) {
             if (session) {
+              if (typeof window !== "undefined") {
+                localStorage.setItem("xvibebot_auth_provider", "supabase");
+              }
               onAuthenticated?.(
                 {
                   uid: user.id,

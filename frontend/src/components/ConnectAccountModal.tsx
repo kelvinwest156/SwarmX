@@ -20,6 +20,7 @@ interface ConnectAccountModalProps {
   onClose: () => void;
   isLoggedIn: boolean;
   linkedUsername?: string | null;
+  supportsInteractiveBrowser?: boolean;
   onSessionUpdated: () => void;
   apiFetch: (url: string, options?: RequestInit) => Promise<Response>;
   notify: (msg: string, isError?: boolean) => void;
@@ -30,18 +31,29 @@ export default function ConnectAccountModal({
   onClose,
   isLoggedIn,
   linkedUsername,
+  supportsInteractiveBrowser = true,
   onSessionUpdated,
   apiFetch,
   notify,
 }: ConnectAccountModalProps) {
-  const [activeTab, setActiveTab] = useState<"browser" | "token">("browser");
+  const [activeTab, setActiveTab] = useState<"browser" | "token">(
+    supportsInteractiveBrowser ? "browser" : "token"
+  );
   const [windowOpened, setWindowOpened] = useState(false);
   const [authToken, setAuthToken] = useState("");
   const [isVerifying, setIsVerifying] = useState(false);
   const [isConnectingToken, setIsConnectingToken] = useState(false);
   const [isDisconnecting, setIsDisconnecting] = useState(false);
-  const [showGuide, setShowGuide] = useState(false);
+  const [showGuide, setShowGuide] = useState(!supportsInteractiveBrowser);
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
+
+  // Sync default tab when modal opens or environment capability changes
+  useEffect(() => {
+    if (isOpen) {
+      setActiveTab(supportsInteractiveBrowser ? "browser" : "token");
+      setShowGuide(!supportsInteractiveBrowser);
+    }
+  }, [isOpen, supportsInteractiveBrowser]);
 
   // Close on Escape key
   useEffect(() => {
@@ -116,12 +128,20 @@ export default function ConnectAccountModal({
     try {
       const res = await apiFetch("/api/browser/launch-login", { method: "POST" });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Failed to open browser.");
+      if (!res.ok) {
+        setWindowOpened(false);
+        if (res.status === 400) {
+          setActiveTab("token");
+          setShowGuide(true);
+        }
+        throw new Error(data.detail || "Failed to open browser.");
+      }
       setFeedback({
-        text: "Dedicated Chromium window opened on your screen. Sign in to X — X-VibeBot will automatically verify your account and close the window for you.",
+        text: "Clean private Chromium window opened on your screen. Sign into your X account — X-VibeBot will verify and close it automatically.",
         isError: false,
       });
     } catch (err: unknown) {
+      setWindowOpened(false);
       const msg = err instanceof Error ? err.message : "Could not launch browser.";
       setFeedback({ text: msg, isError: true });
     }
@@ -137,6 +157,11 @@ export default function ConnectAccountModal({
         notify(`Verified active session for ${data.linked_username || "your account"}.`);
         onSessionUpdated();
         onClose();
+      } else if (res.ok && data.login_in_progress) {
+        setFeedback({
+          text: "Your X sign-in window is still open. Finish signing in on X — X-VibeBot will automatically verify and close it once you reach your home feed.",
+          isError: false,
+        });
       } else {
         setFeedback({
           text: "No active X session detected yet. Complete sign-in in the Chromium window, then click verify.",
@@ -310,43 +335,45 @@ export default function ConnectAccountModal({
             </div>
           ) : (
             <div className="space-y-4">
-              {/* Mode Segment Switch */}
-              <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F4F4F5] dark:bg-[#1C1C1C] border border-[#E4E4E7] dark:border-[#2A2A2A] text-[12.5px] font-medium">
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTab("browser");
-                    setFeedback(null);
-                  }}
-                  className={`py-1.5 rounded-lg transition-all flex items-center justify-center gap-1.5 ${
-                    activeTab === "browser"
-                      ? "bg-white dark:bg-[#2A2A2A] text-[#111111] dark:text-[#F5F5F5] shadow-xs"
-                      : "text-[#71717A] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5]"
-                  }`}
-                >
-                  <Globe className="size-3.5" aria-hidden="true" />
-                  <span>Interactive Browser</span>
-                </button>
+              {/* Mode Segment Switch (only show desktop browser tab when running on local desktop) */}
+              {supportsInteractiveBrowser && (
+                <div className="grid grid-cols-2 p-1 rounded-xl bg-[#F4F4F5] dark:bg-[#1C1C1C] border border-[#E4E4E7] dark:border-[#2A2A2A] text-[12.5px] font-medium">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab("browser");
+                      setFeedback(null);
+                    }}
+                    className={`py-1.5 rounded-lg transition-all flex items-center justify-center gap-1.5 ${
+                      activeTab === "browser"
+                        ? "bg-white dark:bg-[#2A2A2A] text-[#111111] dark:text-[#F5F5F5] shadow-xs"
+                        : "text-[#71717A] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5]"
+                    }`}
+                  >
+                    <Globe className="size-3.5" aria-hidden="true" />
+                    <span>Interactive Browser</span>
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setActiveTab("token");
-                    setFeedback(null);
-                  }}
-                  className={`py-1.5 rounded-lg transition-all flex items-center justify-center gap-1.5 ${
-                    activeTab === "token"
-                      ? "bg-white dark:bg-[#2A2A2A] text-[#111111] dark:text-[#F5F5F5] shadow-xs"
-                      : "text-[#71717A] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5]"
-                  }`}
-                >
-                  <Key className="size-3.5" aria-hidden="true" />
-                  <span>Session Token (Cloud)</span>
-                </button>
-              </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab("token");
+                      setFeedback(null);
+                    }}
+                    className={`py-1.5 rounded-lg transition-all flex items-center justify-center gap-1.5 ${
+                      activeTab === "token"
+                        ? "bg-white dark:bg-[#2A2A2A] text-[#111111] dark:text-[#F5F5F5] shadow-xs"
+                        : "text-[#71717A] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5]"
+                    }`}
+                  >
+                    <Key className="size-3.5" aria-hidden="true" />
+                    <span>Session Token (Cloud)</span>
+                  </button>
+                </div>
+              )}
 
               {/* Tab 1: Interactive Browser Mode */}
-              {activeTab === "browser" && (
+              {activeTab === "browser" && supportsInteractiveBrowser && (
                 <div className="space-y-4">
                   <div className="p-3.5 rounded-xl bg-[#FAFAFA] dark:bg-[#121212] border border-[#E4E4E7] dark:border-[#242424] text-[12.5px] leading-relaxed text-[#52525B] dark:text-[#9E9E9E] space-y-1">
                     <p className="font-medium text-[#111111] dark:text-[#E5E5E5]">
@@ -398,7 +425,7 @@ export default function ConnectAccountModal({
               )}
 
               {/* Tab 2: Direct Token Mode (Perfect for Cloud & Production) */}
-              {activeTab === "token" && (
+              {(activeTab === "token" || !supportsInteractiveBrowser) && (
                 <form onSubmit={handleConnectToken} className="space-y-3.5">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between">

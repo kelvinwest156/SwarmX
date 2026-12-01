@@ -8,13 +8,19 @@ import os
 import sys
 import json
 import time
+import shutil
 import asyncio
 import logging
 import weakref
 from typing import List, Dict, Optional, Any
 from playwright.async_api import async_playwright, BrowserContext, Page, Playwright
 
-from core.security import sanitize_x_cookies, ALLOWED_X_COOKIE_DOMAINS
+from core.security import (
+    sanitize_x_cookies,
+    has_valid_x_auth_cookie,
+    can_launch_headful_browser,
+    ALLOWED_X_COOKIE_DOMAINS,
+)
 from services.browser.process import (
     DEFAULT_PROFILE_DIR,
     get_default_chromium_path,
@@ -92,6 +98,40 @@ def _remove_file_if_exists(path: str) -> None:
             pass
 
 
+def _wipe_profile_contents(profile_dir: str) -> None:
+    """
+    Completely wipes Chromium's persistent session data (Default/Network/Cookies,
+    Local Storage, IndexedDB, cookies_backup.json, session_metadata.json, .disconnected)
+    inside an isolated tenant profile directory while keeping the directory itself intact.
+    """
+    if not profile_dir or not os.path.isdir(profile_dir):
+        return
+    base_name = os.path.basename(os.path.normpath(profile_dir)).lower()
+    if "profile" not in base_name:
+        return
+
+    for attempt in range(3):
+        had_err = False
+        try:
+            entries = list(os.listdir(profile_dir))
+        except Exception:
+            return
+        for entry in entries:
+            full_path = os.path.join(profile_dir, entry)
+            try:
+                if os.path.isdir(full_path) and not os.path.islink(full_path):
+                    shutil.rmtree(full_path)
+                else:
+                    os.remove(full_path)
+            except FileNotFoundError:
+                pass
+            except Exception:
+                had_err = True
+        if not had_err:
+            break
+        time.sleep(0.25)
+
+
 def _filter_and_sanitize_browser_cookies(raw_cookies: Any) -> List[Dict[str, Any]]:
     """
     Filters raw browser context cookies down to X/Twitter domains and prioritizes
@@ -141,6 +181,7 @@ class XBrowserWorker:
         self._stealthed_pages: weakref.WeakSet = weakref.WeakSet()
         self._stealth_tasks: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._login_watcher_task: Optional[asyncio.Task] = None
+        self.login_window_open: bool = False
         self.is_running = False
         self.last_used_at: float = 0.0
         self.logged_in_username: Optional[str] = None
@@ -253,6 +294,8 @@ class XBrowserWorker:
             "--disable-dev-shm-usage",
             "--disable-background-networking",
         ]
+        if not use_headless:
+            args.append("--new-window")
 
         launch_kwargs: Dict[str, Any] = {
             "user_data_dir": self.profile_dir,
@@ -303,12 +346,12 @@ class XBrowserWorker:
                 except Exception:
                     pass
 
-            # Restore sanitized cookies from backup if present (e.g. on cloud restart)
+            # Restore sanitized cookies from backup ONLY if they contain a real auth_token
             if await asyncio.to_thread(os.path.isfile, self.cookies_backup_path):
                 try:
                     saved_cookies = await asyncio.to_thread(_read_json_file, self.cookies_backup_path)
                     clean_cookies = _filter_and_sanitize_browser_cookies(saved_cookies)
-                    if clean_cookies:
+                    if clean_cookies and has_valid_x_auth_cookie(clean_cookies):
                         await self._context.add_cookies(clean_cookies)
                 except Exception as ce:
                     logger.debug(f"Cookie restore notice: {ce}")
@@ -429,12 +472,11 @@ class XBrowserWorker:
             await self._close_context_internal()
 
     async def disconnect(self):
-        """Disconnects the session, clears credentials, and sets the disconnected marker."""
+        """Disconnects the session, wipes Chromium's persistent cookies/storage, and sets .disconnected."""
         await self.stop()
         self.logged_in_username = None
-        await asyncio.to_thread(_remove_file_if_exists, self.cookies_backup_path)
-        meta_path = os.path.join(self.profile_dir, "session_metadata.json")
-        await asyncio.to_thread(_remove_file_if_exists, meta_path)
+        await kill_profile_browser_processes_async(self.profile_dir)
+        await asyncio.to_thread(_wipe_profile_contents, self.profile_dir)
         marker_path = os.path.join(self.profile_dir, ".disconnected")
         try:
             await asyncio.to_thread(_write_text_file, marker_path, "disconnected")
@@ -474,13 +516,13 @@ class XBrowserWorker:
         return await actions.extract_logged_in_handle(page)
 
     async def _backup_cookies_unlocked(self):
-        """Saves current sanitized X context cookies to cookies_backup.json (caller must hold self._lock)."""
+        """Saves current sanitized X context cookies to cookies_backup.json ONLY if auth_token is present."""
         if not self._context:
             return
         try:
             raw_cookies = await self._context.cookies()
             cookies = _filter_and_sanitize_browser_cookies(raw_cookies)
-            if cookies:
+            if cookies and has_valid_x_auth_cookie(cookies):
                 await asyncio.to_thread(_write_json_secure, self.cookies_backup_path, cookies, True)
                 if self.logged_in_username:
                     meta_path = os.path.join(self.profile_dir, "session_metadata.json")
@@ -815,24 +857,48 @@ class XBrowserWorker:
 
     async def open_headful_for_login(self):
         """
-        Closes any existing session, opens a visible browser window to x.com/login,
-        and launches a single tracked background watcher that verifies sign-in and closes the window.
+        Wipes any stale session/cookies in this tenant's isolated profile, opens a clean
+        visible Chromium window to x.com/i/flow/login, and launches a single background
+        watcher that verifies sign-in, syncs encrypted cookies to DB, and closes the window.
         """
-        await self._cancel_login_watcher_if_any()
+        if not can_launch_headful_browser():
+            raise RuntimeError(
+                "Interactive browser sign-in is only supported on desktop environments. "
+                "Use Session Token (Cloud) mode on headless servers."
+            )
 
-        marker_path = os.path.join(self.profile_dir, ".disconnected")
-        await asyncio.to_thread(_remove_file_if_exists, marker_path)
+        await self._cancel_login_watcher_if_any()
 
         try:
             async with self._lock:
                 await self._close_context_internal()
-                logger.info("Opening browser window for manual login...")
+                await kill_profile_browser_processes_async(self.profile_dir)
+                await asyncio.to_thread(_wipe_profile_contents, self.profile_dir)
+                self.logged_in_username = None
+
+                logger.info(
+                    f"Opening clean private Chromium window for manual X login (tenant={self._tenant_id})..."
+                )
                 page = await self._get_page_internal(force_headful=True)
+                if self._context:
+                    try:
+                        await self._context.clear_cookies()
+                    except Exception:
+                        pass
                 try:
-                    await page.goto("https://x.com/login", wait_until="domcontentloaded", timeout=12000)
+                    await page.goto(
+                        "https://x.com/i/flow/login",
+                        wait_until="domcontentloaded",
+                        timeout=15000,
+                    )
                 except Exception as e:
                     logger.warning(f"Initial navigation notice: {e}")
-                logger.info("Browser opened for manual login. Auto-monitoring for sign-in completion...")
+                try:
+                    await page.bring_to_front()
+                except Exception:
+                    pass
+                self.login_window_open = True
+                logger.info("Clean X login window opened. Waiting for user sign-in...")
 
             try:
                 import core.state as app_state
@@ -842,6 +908,7 @@ class XBrowserWorker:
 
             self._login_watcher_task = asyncio.create_task(self._watch_login_and_autoclose(page))
         except Exception:
+            self.login_window_open = False
             try:
                 import core.state as app_state
                 app_state.set_manual_login(self._tenant_id, False)
@@ -853,9 +920,9 @@ class XBrowserWorker:
         """
         Actively monitors the opened login window under `self._lock`.
         As soon as the user logs in:
-        1. Verifies the session by detecting auth cookies and feed/UI elements.
+        1. Verifies the session by detecting a real `auth_token` cookie and logged-in UI.
         2. Extracts the authenticated @username.
-        3. Saves cookies and session metadata to disk.
+        3. Saves cookies & session metadata to disk and syncs encrypted cookies to DB.
         4. Automatically closes the opened browser window and resets manual-login state.
         """
         logger.info("Session auto-verification watcher running. Waiting for X sign-in...")
@@ -921,6 +988,32 @@ class XBrowserWorker:
                                 f"Automatically closing browser window now."
                             )
                             await self._close_context_internal()
+
+                        # Persist newly verified encrypted cookies & linked handle immediately to DB
+                        def _persist_to_db():
+                            from database import SessionLocal
+                            import core.state as app_state
+                            db = SessionLocal()
+                            try:
+                                app_state.sync_detected_username(
+                                    db, tenant_id=self._tenant_id, worker=self
+                                )
+                            finally:
+                                db.close()
+
+                        try:
+                            await asyncio.to_thread(_persist_to_db)
+                            import core.state as app_state
+                            app_state.tenant_login_states[self._tenant_id] = True
+                            if self._tenant_id == "default":
+                                app_state.is_session_logged_in = True
+                            app_state.emit_tenant_event(
+                                self._tenant_id,
+                                "session_verified",
+                                {"linked_username": self.logged_in_username},
+                            )
+                        except Exception as pe:
+                            logger.debug(f"Post-login DB persistence notice: {pe}")
                         return
                 except asyncio.CancelledError:
                     raise
@@ -935,6 +1028,7 @@ class XBrowserWorker:
             except Exception:
                 pass
         finally:
+            self.login_window_open = False
             if self._login_watcher_task is asyncio.current_task():
                 self._login_watcher_task = None
             try:

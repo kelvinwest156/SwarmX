@@ -123,6 +123,7 @@ export default function ResetPasswordPage() {
         if (data.tenant_id) localStorage.setItem("xvibebot_tenant_id", data.tenant_id);
         if (data.user?.email) localStorage.setItem("xvibebot_user_email", data.user.email);
         if (data.user?.name) localStorage.setItem("xvibebot_user_name", data.user.name);
+        localStorage.setItem("xvibebot_auth_provider", "local");
       }
 
       setIsResetSuccess(true);

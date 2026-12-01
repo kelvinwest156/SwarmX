@@ -77,13 +77,14 @@ async def lifespan(app: FastAPI):
                 logger.info(f"Recovered {recovered} stale dispatching tweet(s) on startup.")
 
             cfgs = db_init.query(AgentConfig.tenant_id, AgentConfig.cookies_json).all()
+            from core.security import has_valid_x_auth_cookie
             for c in cfgs:
                 if c.cookies_json:
-                    worker = state.get_tenant_browser_worker(c.tenant_id or "default")
-                    if not os.path.isfile(worker.cookies_backup_path):
-                        try:
-                            decrypted_cookies = get_decrypted_cookies_json(c)
-                            if decrypted_cookies:
+                    try:
+                        decrypted_cookies = get_decrypted_cookies_json(c)
+                        if decrypted_cookies and has_valid_x_auth_cookie(decrypted_cookies):
+                            worker = state.get_tenant_browser_worker(c.tenant_id or "default")
+                            if not os.path.isfile(worker.cookies_backup_path):
                                 saved_cookies = json.loads(decrypted_cookies)
                                 if isinstance(saved_cookies, list) and saved_cookies:
                                     os.makedirs(worker.profile_dir, exist_ok=True)
@@ -94,8 +95,8 @@ async def lifespan(app: FastAPI):
                                     except OSError:
                                         pass
                                     logger.info(f"Hydrated persistent session cookies for tenant '{c.tenant_id}'.")
-                        except Exception as ce:
-                            logger.debug(f"Cookie hydration note for {c.tenant_id}: {scrub_secrets(ce)}")
+                    except Exception as ce:
+                        logger.debug(f"Cookie hydration note for {c.tenant_id}: {scrub_secrets(ce)}")
         finally:
             db_init.close()
     except Exception as e:

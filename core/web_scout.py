@@ -33,10 +33,20 @@ from ai_engine import (
 
 logger = logging.getLogger("x_vibebot.web_scout")
 
-# In-memory bounded LRU cache per niche: {niche_key: (timestamp, [topics])}
-_MAX_TOPIC_CACHE = 100
-_TOPIC_CACHE: "OrderedDict[str, Tuple[float, List[Dict[str, Any]]]]" = OrderedDict()
+# In-memory bounded LRU cache per (tenant_id, niche_key): {(tenant_id, niche_key): (timestamp, [topics])}
+_MAX_TOPIC_CACHE = 200
+_TOPIC_CACHE: "OrderedDict[Tuple[str, str], Tuple[float, List[Dict[str, Any]]]]" = OrderedDict()
 CACHE_TTL_SECONDS = 7200  # 2 hours (default; dynamically overridden by PlatformSettings)
+
+
+def invalidate_tenant_topic_cache(tenant_id: str, niche: Optional[str] = None) -> None:
+    """Evicts cached radar topics strictly for `tenant_id` (optionally scoped to `niche`)."""
+    eff_tenant = (tenant_id or "default").strip() or "default"
+    if niche is not None:
+        _TOPIC_CACHE.pop((eff_tenant, (niche or "tech").strip().lower()), None)
+        return
+    for key in [k for k in list(_TOPIC_CACHE.keys()) if k[0] == eff_tenant]:
+        _TOPIC_CACHE.pop(key, None)
 
 _ALLOWED_RSS_HOSTS = frozenset({"news.google.com"})
 _MAX_RSS_BYTES = 2_000_000
@@ -171,16 +181,18 @@ async def scout_and_rank_topics(
     Scouts the web for breaking niche topics, asks DeepSeek/Gemini to extract an optimal 2-4 word X search query,
     and returns a ranked list of creator-ready trend items with hot-take summaries.
     """
+    eff_tenant = (tenant_id or "default").strip() or "default"
     niche_key = (niche or "tech").strip().lower()
+    cache_key = (eff_tenant, niche_key)
     cache_ttl = await asyncio.to_thread(_get_effective_cache_ttl)
 
     now = datetime.utcnow().timestamp()
-    if niche_key in _TOPIC_CACHE:
-        cached_time, cached_items = _TOPIC_CACHE[niche_key]
+    if cache_key in _TOPIC_CACHE:
+        cached_time, cached_items = _TOPIC_CACHE[cache_key]
         if now - cached_time < cache_ttl and cached_items:
-            _TOPIC_CACHE.move_to_end(niche_key)
+            _TOPIC_CACHE.move_to_end(cache_key)
             return cached_items[:limit]
-        _TOPIC_CACHE.pop(niche_key, None)
+        _TOPIC_CACHE.pop(cache_key, None)
 
     raw_news = await fetch_google_news_topics(query=niche, limit=limit + 2)
     if not raw_news:
@@ -364,8 +376,8 @@ Respond ONLY with a valid JSON object containing a "topics" array (or a JSON arr
         })
 
     results.sort(key=lambda x: x["relevance_score"], reverse=True)
-    _TOPIC_CACHE[niche_key] = (now, results)
-    _TOPIC_CACHE.move_to_end(niche_key)
+    _TOPIC_CACHE[cache_key] = (now, results)
+    _TOPIC_CACHE.move_to_end(cache_key)
     while len(_TOPIC_CACHE) > _MAX_TOPIC_CACHE:
         _TOPIC_CACHE.popitem(last=False)
 

@@ -12,6 +12,8 @@ from typing import Optional, Dict, Any, List, Set
 
 from services.ai_client import (
     get_best_available_model,
+    get_cached_working_gemini_model,
+    set_cached_working_gemini_model,
     sanitize_model_for_provider,
     get_gemini_client,
     get_deepseek_client,
@@ -190,10 +192,10 @@ async def _evaluate_with_gemini(
             max_output_tokens=1000 if include_variants else 350,
         )
 
-        global _last_working_gemini_model
+        cached_gem = get_cached_working_gemini_model(tenant_id)
         fallback_candidates = []
-        if _last_working_gemini_model and _last_working_gemini_model != "gemini-3.8-flash":
-            fallback_candidates.append(_last_working_gemini_model)
+        if cached_gem and cached_gem != "gemini-3.8-flash":
+            fallback_candidates.append(cached_gem)
         fallback_candidates.extend([
             clean_model,
             "gemini-2.0-flash",
@@ -215,7 +217,7 @@ async def _evaluate_with_gemini(
                     timeout=9.0,
                 )
                 clean_model = candidate_model
-                _last_working_gemini_model = candidate_model
+                set_cached_working_gemini_model(tenant_id, candidate_model)
                 break
             except asyncio.TimeoutError as te:
                 last_err = te

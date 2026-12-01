@@ -64,7 +64,7 @@ async def scan_web_radar_now(
     db: Session = Depends(get_db),
 ):
     """Forces a fresh scrape of Google News for the creator's niche."""
-    from core.web_scout import _TOPIC_CACHE
+    from core.web_scout import invalidate_tenant_topic_cache
 
     tenant_id, cfg = tenant_cfg
 
@@ -75,8 +75,7 @@ async def scan_web_radar_now(
         return niche_val, key_val
 
     niche, custom_key = await asyncio.to_thread(_load_ctx)
-    niche_key = niche.strip().lower()
-    _TOPIC_CACHE.pop(niche_key, None)
+    invalidate_tenant_topic_cache(tenant_id, niche)
 
     topics = await scout_and_rank_topics(
         niche=niche,

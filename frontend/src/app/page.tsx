@@ -69,6 +69,7 @@ interface AgentStatus {
   active_hours_end?: number;
   scheduled_count: number;
   is_logged_in: boolean;
+  supports_interactive_browser?: boolean;
   linked_username?: string | null;
   pending_approvals_count: number;
   total_processed_count: number;
@@ -293,8 +294,17 @@ export default function HomePage() {
       }
     }
 
-    const { data: sub } = subscribeToAuth((_event, session) => {
+    const { data: sub } = subscribeToAuth((event, session) => {
       if (session?.user && session.access_token) {
+        // Never allow a leftover Supabase INITIAL_SESSION to overwrite an active FastAPI local login
+        if (
+          typeof window !== "undefined" &&
+          event === "INITIAL_SESSION" &&
+          localStorage.getItem("xvibebot_auth_provider") === "local" &&
+          localStorage.getItem("xvibebot_auth_token")
+        ) {
+          return;
+        }
         const u = session.user;
         const name = u.user_metadata?.name || u.email?.split("@")[0] || "Creator";
         setPending([]);
@@ -312,6 +322,7 @@ export default function HomePage() {
         if (typeof window !== "undefined") {
           localStorage.setItem("xvibebot_auth_token", session.access_token);
           localStorage.setItem("xvibebot_tenant_id", u.id);
+          localStorage.setItem("xvibebot_auth_provider", "supabase");
           if (u.email) localStorage.setItem("xvibebot_user_email", u.email);
           localStorage.setItem("xvibebot_user_name", name);
         }
@@ -363,12 +374,13 @@ export default function HomePage() {
       localStorage.removeItem("xvibebot_tenant_id");
       localStorage.removeItem("xvibebot_user_email");
       localStorage.removeItem("xvibebot_user_name");
+      localStorage.removeItem("xvibebot_auth_provider");
       localStorage.removeItem("xvibebot_demo_mode");
       sessionStorage.removeItem("xvibebot_onboarding_skipped");
     }
     setAuthToken("");
     setUserProfile(null);
-    setTenantId("default");
+    setTenantId("");
     setStatus(null);
     setConfig(null);
     syncEtagRef.current = null;
@@ -398,7 +410,6 @@ export default function HomePage() {
       }
 
       const headers = new Headers(options.headers || {});
-      headers.set("X-Tenant-Id", tenantId);
       if (authToken) {
         headers.set("Authorization", `Bearer ${authToken}`);
       }
@@ -1018,6 +1029,7 @@ export default function HomePage() {
         userName={userProfile?.name}
         isLoggedIn={Boolean(status?.is_logged_in)}
         linkedUsername={status?.linked_username}
+        supportsInteractiveBrowser={status?.supports_interactive_browser ?? true}
         theme={theme}
         onToggleTheme={toggleTheme}
         onSignOut={handleSignOut}
@@ -2373,6 +2385,7 @@ export default function HomePage() {
         onClose={() => setConnectModalOpen(false)}
         isLoggedIn={Boolean(status?.is_logged_in)}
         linkedUsername={status?.linked_username}
+        supportsInteractiveBrowser={status?.supports_interactive_browser ?? true}
         onSessionUpdated={() => {
           refresh(false, true);
           loadHistory();

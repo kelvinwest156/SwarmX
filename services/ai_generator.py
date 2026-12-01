@@ -15,6 +15,8 @@ from typing import Optional, Dict, Any, List, Set, Tuple
 from services.ai_client import (
     get_active_provider,
     get_best_available_model,
+    get_cached_working_gemini_model,
+    set_cached_working_gemini_model,
     sanitize_model_for_provider,
     get_gemini_client,
     get_deepseek_client,
@@ -254,11 +256,11 @@ async def _generate_original_with_gemini(
 
     try:
         from google.genai import types
-        global _last_working_gemini_model
+        cached_gem = get_cached_working_gemini_model(tenant_id)
 
         fallback_candidates = []
-        if _last_working_gemini_model and _last_working_gemini_model != "gemini-3.8-flash":
-            fallback_candidates.append(_last_working_gemini_model)
+        if cached_gem and cached_gem != "gemini-3.8-flash":
+            fallback_candidates.append(cached_gem)
         fallback_candidates.extend([
             chosen_model,
             "gemini-2.0-flash",
@@ -309,7 +311,7 @@ async def _generate_original_with_gemini(
                     if resp and resp.text and "{" in resp.text:
                         response = resp
                         used_model = candidate_model
-                        _last_working_gemini_model = candidate_model
+                        set_cached_working_gemini_model(tenant_id, candidate_model)
                         break
                 except Exception as e:
                     last_err = e
@@ -710,7 +712,7 @@ async def generate_strategy_brief(
                 from google.genai import types
                 chosen = sanitize_model_for_provider(
                     "gemini",
-                    model_name if (model_name and model_name != "auto") else _last_working_gemini_model,
+                    model_name if (model_name and model_name != "auto") else get_cached_working_gemini_model(eff_tenant),
                 )
                 candidates = list(
                     dict.fromkeys([chosen, "gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.5-flash"])
