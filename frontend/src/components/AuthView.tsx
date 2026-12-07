@@ -1,31 +1,10 @@
 "use client";
 
 import React, { useState, useMemo, useEffect } from "react";
-import { motion, AnimatePresence } from "framer-motion";
-import {
-  CheckCircle2,
-  Loader2,
-  AlertCircle,
-  Sun,
-  Moon,
-  Eye,
-  EyeOff,
-  Clock,
-  ArrowLeft,
-  Sparkles,
-  ShieldCheck,
-  Brain,
-  Lock,
-  KeyRound,
-  ChevronDown,
-  X as CloseIcon,
-  Check,
-} from "lucide-react";
 import {
   isSupabaseConfigured,
   signInWithEmail,
   signUpWithEmail,
-  signInWithTwitter,
   signOutUser,
   resetPasswordForEmail,
   updateUserPassword,
@@ -43,44 +22,18 @@ interface AuthViewProps {
   onBack?: () => void;
 }
 
-function getPasswordStrength(pw: string): { score: number; label: string } {
-  if (!pw) return { score: 0, label: "Minimum 6 characters" };
-  if (pw.length < 6) return { score: 1, label: `${6 - pw.length} more characters needed` };
-  let score = 2;
-  if (pw.length >= 10) score += 1;
-  if (/[A-Z]/.test(pw) && /[0-9!@#$%^&*(),.?":{}|<>]/.test(pw)) score += 1;
-  const labels = ["", "Too short", "Fair", "Good", "Strong"];
-  return { score: Math.min(score, 4), label: labels[Math.min(score, 4)] };
+function getPasswordStrength(pw: string): { tier: 0 | 1 | 2 | 3; label: string } {
+  if (!pw) return { tier: 0, label: "Min 6 chars" };
+  if (pw.length < 6) return { tier: 1, label: "Weak" };
+  if (pw.length < 10 || !/[0-9!@#$%^&*(),.?":{}|<>]/.test(pw)) return { tier: 2, label: "Fair" };
+  return { tier: 3, label: "Strong" };
 }
-
-const FAQS = [
-  {
-    q: "Will my X account get shadowbanned?",
-    a: "No. X-VibeBot uses randomized 45–180s delays, daily action caps, and circadian sleep so activity stays well within natural human browsing limits.",
-  },
-  {
-    q: "How does it avoid sounding like an AI bot?",
-    a: "It hard-bans 100+ overused AI phrases ('delve', 'game-changer', 'spot on') and continuously tunes its tone from your manual edits.",
-  },
-  {
-    q: "Are my passwords safe?",
-    a: "We never ask for your password. Sessions sync directly through AES-256 encrypted browser cookies in sandboxed containers.",
-  },
-  {
-    q: "Can I approve replies before posting?",
-    a: "Yes. The Smart Queue lets you review, edit, or reject drafts with 1 click before anything is scheduled.",
-  },
-  {
-    q: "How much time will this save me?",
-    a: "Review and approve 15–20 high-signal replies in under 10 minutes a day, without doomscrolling the feed.",
-  },
-];
 
 export default function AuthView({
   onAuthenticated,
   theme = "light",
   onToggleTheme,
-  initialMode = "signin",
+  initialMode = "signup",
   onBack,
 }: AuthViewProps) {
   const [mode, setMode] = useState<"signin" | "signup" | "forgot" | "reset">(initialMode);
@@ -92,127 +45,124 @@ export default function AuthView({
   const [showPassword, setShowPassword] = useState(false);
   const [showConfirmPassword, setShowConfirmPassword] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isXBusy, setIsXBusy] = useState(false);
-  const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
-  const [showFeaturesModal, setShowFeaturesModal] = useState(false);
-  const [openFaqIndex, setOpenFaqIndex] = useState<number | null>(null);
+  const [emailTouched, setEmailTouched] = useState(false);
+  const [passwordTouched, setPasswordTouched] = useState(false);
+  const [confirmTouched, setConfirmTouched] = useState(false);
+  const [banner, setBanner] = useState<{ kind: "error" | "success" | "info"; text: string } | null>(null);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
 
   const strength = useMemo(() => getPasswordStrength(password), [password]);
 
-  // Inspect URL parameters for password reset tokens or recovery links
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
+
   useEffect(() => {
     if (typeof window !== "undefined") {
       const params = new URLSearchParams(window.location.search);
       const hash = window.location.hash || "";
       const tokenParam = params.get("token") || params.get("reset_token");
       const modeParam = params.get("mode");
+      const expiredParam = params.get("expired");
 
       if (tokenParam) {
         setResetToken(tokenParam);
         setMode("reset");
+      } else if (expiredParam === "true") {
+        setMode("forgot");
+        setBanner({ kind: "error", text: "This link has expired. Request a new one." });
       } else if (modeParam === "reset" || hash.includes("type=recovery")) {
         setMode("reset");
+      } else if (modeParam === "signin" || modeParam === "signup" || modeParam === "forgot") {
+        setMode(modeParam);
       }
     }
   }, []);
 
-  const switchMode = (nextMode: "signin" | "signup" | "forgot" | "reset") => {
-    setMode(nextMode);
-    setFeedback(null);
+  const showToast = (msg: string) => {
+    setToastMsg(msg);
+    setTimeout(() => setToastMsg(null), 2800);
   };
 
-  const handleForgotPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setIsSubmitting(true);
-    setFeedback(null);
+  const switchMode = (next: "signin" | "signup" | "forgot" | "reset") => {
+    setMode(next);
+    setBanner(null);
+    setEmailTouched(false);
+    setPasswordTouched(false);
+    setConfirmTouched(false);
+  };
 
+  const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim());
+  const passwordValid = password.length >= 6;
+  const confirmValid = password === confirmPassword;
+
+  const handleForgotPassword = async () => {
+    setEmailTouched(true);
+    if (!emailValid) return;
+
+    setIsSubmitting(true);
+    setBanner(null);
     const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail || !cleanEmail.includes("@")) {
-      setFeedback({ text: "Please provide a valid email address.", isError: true });
-      setIsSubmitting(false);
-      return;
-    }
 
     try {
-      // 1. Prioritize FastAPI backend SMTP service (delivers via your configured Gmail SMTP)
       const clientOrigin = typeof window !== "undefined" ? window.location.origin : undefined;
       const res = await fetch("/api/auth/forgot-password", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: cleanEmail,
-          app_url: clientOrigin,
-        }),
+        body: JSON.stringify({ email: cleanEmail, app_url: clientOrigin }),
       });
       const data = await res.json();
 
       if (!res.ok) {
-        // Fallback to Supabase password recovery if backend user was not found
         if (isSupabaseConfigured) {
           const { error } = await resetPasswordForEmail(cleanEmail);
           if (!error) {
-            setFeedback({
-              text: "Password reset instructions sent! Please check your email inbox.",
-              isError: false,
+            setBanner({
+              kind: "success",
+              text: "Check your inbox — if that email is registered, a reset link is on its way.",
             });
             return;
           }
         }
-        throw new Error(data.detail || data.message || "Failed to initiate password reset.");
+        throw new Error(data.detail || data.message || "Could not send reset link.");
       }
 
       if (data.reset_token) {
         setResetToken(data.reset_token);
         setMode("reset");
-        setFeedback({
-          text: "Reset token ready! Enter your new password below.",
-          isError: false,
-        });
+        setBanner({ kind: "info", text: "Reset token ready. Choose your new password below." });
       } else {
-        setFeedback({
-          text: data.message || "A password reset link has been sent to your email inbox. Please check your inbox.",
-          isError: false,
+        setBanner({
+          kind: "success",
+          text: data.message || "Check your inbox — if that email is registered, a reset link is on its way.",
         });
       }
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to request password reset.";
-      setFeedback({ text: msg, isError: true });
+      setBanner({ kind: "error", text: msg });
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleResetPassword = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleResetPassword = async () => {
+    setPasswordTouched(true);
+    setConfirmTouched(true);
+    if (!passwordValid || !confirmValid) return;
+
     setIsSubmitting(true);
-    setFeedback(null);
-
-    if (password.length < 6) {
-      setFeedback({ text: "Password must be at least 6 characters long.", isError: true });
-      setIsSubmitting(false);
-      return;
-    }
-
-    if (password !== confirmPassword) {
-      setFeedback({ text: "Passwords do not match. Please re-enter.", isError: true });
-      setIsSubmitting(false);
-      return;
-    }
+    setBanner(null);
 
     try {
-      // If we have a backend resetToken (from email link param or local fallback)
-      if (resetToken && resetToken.trim()) {
+      if (resetToken.trim()) {
         const res = await fetch("/api/auth/reset-password", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            token: resetToken.trim(),
-            new_password: password,
-          }),
+          body: JSON.stringify({ token: resetToken.trim(), new_password: password }),
         });
         const data = await res.json();
         if (!res.ok) {
-          throw new Error(data.detail || data.message || "Failed to reset password.");
+          throw new Error(data.detail || data.message || "This link has expired. Request a new one.");
         }
 
         if (typeof window !== "undefined") {
@@ -223,16 +173,10 @@ export default function AuthView({
           localStorage.setItem("xvibebot_tenant_id", data.tenant_id);
           localStorage.setItem("xvibebot_user_email", data.user.email);
           localStorage.setItem("xvibebot_auth_provider", "local");
-          if (data.user.name) {
-            localStorage.setItem("xvibebot_user_name", data.user.name);
-          }
+          if (data.user.name) localStorage.setItem("xvibebot_user_name", data.user.name);
         }
 
-        setFeedback({
-          text: "Password updated successfully! Welcome back.",
-          isError: false,
-        });
-
+        showToast("Password updated. Welcome back to Swarm.");
         onAuthenticated?.(
           {
             uid: data.user.uid,
@@ -246,75 +190,44 @@ export default function AuthView({
         return;
       }
 
-      // Supabase recovery session fallback if no token was passed
       if (isSupabaseConfigured) {
         const { error } = await updateUserPassword(password);
         if (error) throw error;
-        setFeedback({
-          text: "Password updated successfully! Redirecting to sign in...",
-          isError: false,
-        });
-        setTimeout(() => {
-          setMode("signin");
-          setPassword("");
-          setConfirmPassword("");
-        }, 1500);
+        showToast("Password updated. Sign in with your new password.");
+        setPassword("");
+        setConfirmPassword("");
+        switchMode("signin");
         return;
       }
 
-      throw new Error("Missing reset token. Please request a new password reset link from your email.");
+      throw new Error("Missing reset token. Please request a new reset link.");
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Failed to reset password.";
-      setFeedback({ text: msg, isError: true });
+      setBanner({ kind: "error", text: msg });
     } finally {
       setIsSubmitting(false);
     }
   };
 
-  const handleXAuth = async () => {
-    setIsXBusy(true);
-    setFeedback(null);
-    try {
-      if (isSupabaseConfigured) {
-        if (typeof window !== "undefined") {
-          localStorage.setItem("xvibebot_auth_provider", "supabase");
-        }
-        const { error } = await signInWithTwitter();
-        if (error) {
-          const lower = error.message?.toLowerCase() || "";
-          if (lower.includes("not enabled") || lower.includes("unsupported provider") || lower.includes("validation_failed")) {
-            setFeedback({
-              text: "X OAuth is not yet enabled in your Supabase dashboard (Authentication > Providers > Twitter). Please sign in with your email & password below.",
-              isError: true,
-            });
-            return;
-          }
-          throw error;
-        }
-      } else {
-        setFeedback({
-          text: "Supabase authentication is not configured. Continue with your email and password below.",
-          isError: true,
-        });
-      }
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "X authentication could not be started.";
-      setFeedback({ text: msg, isError: true });
-    } finally {
-      setIsXBusy(false);
-    }
-  };
+  const handleEmailAuth = async () => {
+    setEmailTouched(true);
+    setPasswordTouched(true);
+    if (mode === "signup") setConfirmTouched(true);
 
-  const handleEmailAuth = async (e: React.FormEvent) => {
-    e.preventDefault();
+    if (!emailValid) return;
+    if (mode === "signup" && (!passwordValid || !confirmValid)) return;
+    if (mode === "signin" && !passwordValid) {
+      setBanner({ kind: "error", text: "Email or password is incorrect." });
+      return;
+    }
+
     setIsSubmitting(true);
-    setFeedback(null);
+    setBanner(null);
 
     const cleanEmail = email.trim().toLowerCase();
     const cleanName = name.trim() || cleanEmail.split("@")[0];
 
     try {
-      // 1. Primary: Direct FastAPI backend workspace authentication
       const endpoint = mode === "signin" ? "/api/auth/signin" : "/api/auth/signup";
       const res = await fetch(endpoint, {
         method: "POST",
@@ -355,7 +268,6 @@ export default function AuthView({
         return;
       }
 
-      // 2. Secondary fallback: Check Supabase Auth if backend credentials didn't match
       if (isSupabaseConfigured) {
         if (mode === "signin") {
           const { user, session, error } = await signInWithEmail(cleanEmail, password);
@@ -393,9 +305,9 @@ export default function AuthView({
                 true
               );
             } else {
-              setFeedback({
-                text: "Check your inbox for the verification link to activate your workspace.",
-                isError: false,
+              setBanner({
+                kind: "success",
+                text: "Check your inbox for the verification link to activate your studio.",
               });
             }
             return;
@@ -403,834 +315,368 @@ export default function AuthView({
         }
       }
 
-      // If backend failed and Supabase didn't match either, show backend error
-      throw new Error(data.detail || data.message || "Invalid email or password.");
+      throw new Error(data.detail || data.message || "Email or password is incorrect.");
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Authentication failed. Check your connection and try again.";
-      setFeedback({ text: msg, isError: true });
+      setBanner({ kind: "error", text: msg });
     } finally {
       setIsSubmitting(false);
     }
   };
 
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (isSubmitting) return;
+    if (mode === "forgot") return handleForgotPassword();
+    if (mode === "reset") return handleResetPassword();
+    return handleEmailAuth();
+  };
+
+  const titleText =
+    mode === "signup"
+      ? "Create your studio"
+      : mode === "signin"
+      ? "Welcome back"
+      : mode === "forgot"
+      ? "Reset your password"
+      : "Choose a new password";
+
+  const subtitleText =
+    mode === "signup"
+      ? "Start your 7-day free trial. Setup takes 2 minutes."
+      : mode === "signin"
+      ? "Sign in to open your Swarm Studio."
+      : mode === "forgot"
+      ? "Enter your email and we'll send you a single-use reset link."
+      : "Other signed-in sessions will be signed out after reset.";
+
+  const submitLabel = isSubmitting
+    ? "Working..."
+    : mode === "signup"
+    ? "Start 7-day free trial"
+    : mode === "signin"
+    ? "Sign in"
+    : mode === "forgot"
+    ? "Send reset link"
+    : "Update password";
+
   return (
-    <div className="min-h-dvh bg-white dark:bg-[#0E0E0E] text-[#111111] dark:text-[#F5F5F5] grid lg:grid-cols-[46%_54%] xl:grid-cols-[44%_56%] selection:bg-[#111111] selection:text-white dark:selection:bg-white dark:selection:text-[#111111] transition-colors duration-200">
-      {/* Left Editorial Product Stage (Desktop) */}
-      <aside className="hidden lg:flex flex-col justify-between bg-[#F4F4F5] dark:bg-[#131313] border-r border-[#E4E4E7] dark:border-[#222222] p-10 xl:p-14 relative overflow-hidden">
-        {/* Top Brand Lockup */}
-        <div className="flex items-center justify-between relative z-10">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-lg bg-[#111111] dark:bg-[#F5F5F5] text-white dark:text-[#111111] flex items-center justify-center shrink-0">
-              <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
-                <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
-              </svg>
-            </div>
-            <span className="font-display font-semibold text-[15px] tracking-[-0.02em] text-[#111111] dark:text-[#F5F5F5]">
-              X-VibeBot
+    <div className="min-h-screen w-full flex flex-col justify-between p-gutter-xl relative bg-light-background dark:bg-dark-background text-light-on-surface dark:text-dark-on-surface font-body antialiased transition-colors duration-200">
+      {/* CALM TOP BAR */}
+      <header className="w-full max-w-6xl mx-auto flex items-center justify-between gap-gutter-md">
+        <button
+          type="button"
+          onClick={() => {
+            if (onBack) onBack();
+            else if (typeof window !== "undefined") window.location.href = "/";
+          }}
+          className="inline-flex items-center gap-gutter-sm group"
+        >
+          <span className="font-headline text-headline-md font-bold tracking-tight swarm-logo-gradient">
+            Swarm
+          </span>
+          <span className="font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant group-hover:text-light-on-surface dark:group-hover:text-dark-on-surface transition-colors">
+            ← Back to home
+          </span>
+        </button>
+
+        {onToggleTheme && (
+          <button
+            type="button"
+            onClick={onToggleTheme}
+            aria-label="Toggle Light and Dark theme"
+            className="w-9 h-9 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex items-center justify-center text-light-on-surface dark:text-dark-on-surface hover:-translate-y-0.5 active:scale-95 transition-all"
+          >
+            <span className="material-symbols-outlined text-[18px]">
+              {theme === "dark" ? "light_mode" : "dark_mode"}
             </span>
-            <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-white dark:bg-[#1E1E1E] text-[#52525B] dark:text-[#9E9E9E] border border-[#E4E4E7] dark:border-[#2C2C2C]">
-              v2.0
-            </span>
-          </div>
+          </button>
+        )}
+      </header>
 
-          {onBack && (
-            <button
-              type="button"
-              onClick={onBack}
-              className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#52525B] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5] transition-colors"
-            >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Back to Home</span>
-            </button>
-          )}
-        </div>
-
-        {/* Center Editorial Value + Live Calibration Artifact */}
-        <div className="max-w-[440px] space-y-6 my-auto py-8 relative z-10">
-          <div className="space-y-2">
-            <h2 className="font-display text-[26px] xl:text-[30px] font-semibold leading-[1.2] tracking-[-0.03em] text-[#111111] dark:text-[#F5F5F5] text-balance">
-              Show up in the right conversations.
-            </h2>
-            <p className="text-[14px] leading-relaxed text-[#52525B] dark:text-[#A1A1AA] text-pretty">
-              Autonomous X studio calibrated to your authentic voice.
-            </p>
-          </div>
-
-          {/* Authentic Product Preview Surface */}
-          <div className="rounded-xl bg-white dark:bg-[#181818] border border-[#E4E4E7] dark:border-[#262626] p-4 xl:p-5 shadow-[0_1px_2px_rgba(0,0,0,0.03)] dark:shadow-[0_8px_24px_rgba(0,0,0,0.45)] space-y-3.5">
-            {/* Incoming Thread Context */}
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-[12px]">
-                <div className="flex items-center gap-2">
-                  <div className="w-5 h-5 rounded-full bg-[#E4E4E7] dark:bg-[#2A2A2A] flex items-center justify-center text-[10px] font-semibold text-[#111111] dark:text-[#F5F5F5]">
-                    M
-                  </div>
-                  <span className="font-medium text-[#111111] dark:text-[#E5E5E5]">@marclou_dev</span>
-                  <span className="text-[#A1A1AA] dark:text-[#6E6E6E]">12m ago</span>
-                </div>
-                <span className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                  High relevance
-                </span>
-              </div>
-              <p className="text-[12.5px] leading-[1.55] text-[#52525B] dark:text-[#A3A3A3] pl-7">
-                Anyone running usage-based billing in production—how do you handle card expirations without hurting retention?
-              </p>
-            </div>
-
-            {/* Calibrated Voice Reply */}
-            <div className="relative pl-7 pt-1">
-              <div className="absolute left-[9px] -top-2 bottom-3 w-[1.5px] bg-[#E4E4E7] dark:bg-[#2A2A2A]" />
-              <div className="absolute left-[6px] top-3.5 w-[7.5px] h-[7.5px] rounded-full bg-[#EA580C]" />
-
-              <div className="rounded-lg bg-[#FAFAFA] dark:bg-[#131313] border border-[#E4E4E7] dark:border-[#262626] p-3 space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11.5px] font-medium text-[#111111] dark:text-[#F5F5F5]">
-                    Drafted in your voice
-                  </span>
-                  <span className="inline-flex items-center gap-1 text-[11px] text-[#EA580C] font-medium">
-                    <Clock className="w-3 h-3" />
-                    Scheduled in 14m
-                  </span>
-                </div>
-                <p className="text-[12px] leading-[1.55] text-[#111111] dark:text-[#E5E5E5]">
-                  Give a 72-hour in-app banner before sending a single billing email. Most failed renewals are expired virtual cards, not churn.
-                </p>
-                <div className="pt-2 border-t border-[#E4E4E7]/80 dark:border-[#222222] flex items-center justify-between text-[11px] text-[#71717A] dark:text-[#787878]">
-                  <span>Calibrated from 24 approved edits</span>
-                  <span>Zero clichés</span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Clean 3 Feature Tags */}
-          <div className="flex items-center gap-4 text-[12px] text-[#71717A] dark:text-[#8E8E8E] pt-1">
-            <span>✓ Human pacing</span>
-            <span>•</span>
-            <span>✓ Zero AI clichés</span>
-            <span>•</span>
-            <span>✓ Cookie sync</span>
-          </div>
-        </div>
-
-        {/* Quiet Security Architecture Line */}
-        <div className="text-[12px] text-[#71717A] dark:text-[#737373] relative z-10">
-          Dedicated browser container per workspace. Credentials remain encrypted and isolated.
-        </div>
-      </aside>
-
-      {/* Right Interactive Form Stage */}
-      <div className="flex flex-col justify-between min-h-dvh px-5 py-5 sm:px-10 sm:py-7">
-        {/* Top Utility Header */}
-        <header className="flex items-center justify-between gap-4">
-          {/* Mobile Brand Lockup */}
-          <div className="flex lg:hidden items-center gap-2">
-            {onBack && (
-              <button
-                type="button"
-                onClick={onBack}
-                aria-label="Back to home"
-                className="w-8 h-8 rounded-lg border border-[#E4E4E7] dark:border-[#262626] flex items-center justify-center text-[#52525B] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5] transition-colors"
-              >
-                <ArrowLeft className="w-4 h-4" />
-              </button>
-            )}
-            <div className="w-8 h-8 rounded-lg bg-[#111111] dark:bg-[#F5F5F5] text-white dark:text-[#111111] flex items-center justify-center shrink-0">
-              <svg className="w-3.5 h-3.5 fill-current" viewBox="0 0 24 24">
-                <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
-              </svg>
-            </div>
-            <span className="font-display font-semibold text-[15px] tracking-[-0.02em]">
-              X-VibeBot
-            </span>
-            <span className="text-[11px] font-medium px-2 py-0.5 rounded-full bg-[#F4F4F5] dark:bg-[#1A1A1A] text-[#52525B] dark:text-[#9E9E9E] border border-[#E4E4E7] dark:border-[#262626]">
-              v2.0
-            </span>
-          </div>
-
-          <div className="hidden lg:block" />
-
-          {/* Right Controls: Quick Mode Switch + Theme Toggle */}
-          <div className="flex items-center gap-2 sm:gap-2.5">
-            <button
-              type="button"
-              onClick={() => setShowFeaturesModal(true)}
-              className="h-8 px-2.5 sm:px-3 rounded-lg border border-[#E4E4E7] dark:border-[#262626] text-[12px] font-medium text-[#52525B] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5] hover:bg-[#F4F4F5] dark:hover:bg-[#1A1A1A] inline-flex items-center gap-1.5 transition-colors"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-[#EA580C]" />
-              <span className="hidden sm:inline">Why X-VibeBot & FAQ</span>
-              <span className="sm:hidden">FAQ</span>
-            </button>
-
-            {mode === "signin" ? (
+      {/* CENTERED AUTH CARD */}
+      <main className="flex-1 flex items-center justify-center py-gutter-xl">
+        <section
+          aria-label="Authentication"
+          className="w-full max-w-md rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-xl sm:p-section soft-card modal-pop flex flex-col gap-gutter-lg"
+        >
+          {/* Mode Switcher */}
+          {(mode === "signup" || mode === "signin") && (
+            <div className="grid grid-cols-2 p-1 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
               <button
                 type="button"
                 onClick={() => switchMode("signup")}
-                className="h-8 px-3 rounded-lg border border-[#E4E4E7] dark:border-[#262626] text-[12px] font-medium text-[#52525B] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5] hover:bg-[#F4F4F5] dark:hover:bg-[#1A1A1A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 dark:focus-visible:ring-white transition-colors"
+                className={`py-2 rounded-full font-label text-label-lg transition-all ${
+                  mode === "signup"
+                    ? "bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary"
+                    : "text-light-on-surface dark:text-dark-on-surface hover:opacity-80"
+                }`}
               >
-                Create account
+                Sign up
               </button>
-            ) : (
               <button
                 type="button"
                 onClick={() => switchMode("signin")}
-                className="h-8 px-3 rounded-lg border border-[#E4E4E7] dark:border-[#262626] text-[12px] font-medium text-[#52525B] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5] hover:bg-[#F4F4F5] dark:hover:bg-[#1A1A1A] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-900 dark:focus-visible:ring-white transition-colors"
+                className={`py-2 rounded-full font-label text-label-lg transition-all ${
+                  mode === "signin"
+                    ? "bg-light-primary dark:bg-dark-primary text-light-on-primary dark:text-dark-on-primary"
+                    : "text-light-on-surface dark:text-dark-on-surface hover:opacity-80"
+                }`}
               >
                 Sign in
               </button>
-            )}
+            </div>
+          )}
 
-            {onToggleTheme && (
-              <button
-                type="button"
-                onClick={onToggleTheme}
-                className="w-8 h-8 rounded-lg border border-[#E4E4E7] dark:border-[#262626] flex items-center justify-center text-[#52525B] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5] hover:bg-[#F4F4F5] dark:hover:bg-[#1A1A1A] transition-colors"
-                title={theme === "light" ? "Switch to dark theme" : "Switch to light theme"}
-                aria-label="Toggle theme"
-              >
-                {theme === "light" ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4 text-amber-400" />}
-              </button>
-            )}
-          </div>
-        </header>
+          {/* Header */}
+          <header className="flex flex-col gap-gutter-xs">
+            <h1 className="font-headline text-headline-lg text-light-on-surface dark:text-dark-on-surface">
+              {titleText}
+            </h1>
+            <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              {subtitleText}
+            </p>
+          </header>
 
-        {/* Centered Form Container */}
-        <main className="w-full max-w-[380px] mx-auto my-auto py-8">
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={mode}
-              initial={{ opacity: 0, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -4 }}
-              transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-              className="space-y-6"
+          {/* Notice Banner */}
+          {banner && (
+            <div
+              className={`rounded-lg p-gutter-md border flex items-start gap-gutter-sm ${
+                banner.kind === "error"
+                  ? "bg-light-error-container dark:bg-dark-error-container border-light-error/30 text-light-on-error-container dark:text-dark-on-error-container"
+                  : banner.kind === "success"
+                  ? "bg-light-secondary-container dark:bg-dark-secondary-container border-success/30 text-light-on-secondary-container dark:text-dark-on-secondary-container"
+                  : "bg-light-primary-container dark:bg-dark-surface-container-high border-brand-violet/25 text-light-on-primary-container dark:text-dark-on-surface"
+              }`}
             >
-              {/* Form Heading */}
-              <div className="space-y-1.5">
-                {mode === "signup" && (
-                  <div className="inline-flex items-center gap-2 text-[12px] font-medium text-[#EA580C] mb-1">
-                    <span>Step 1 of 2</span>
-                    <span className="text-[#D4D4D8] dark:text-[#333333]">/</span>
-                    <span className="text-[#71717A] dark:text-[#8E8E8E]">Create workspace</span>
-                  </div>
-                )}
-                {mode === "forgot" && (
-                  <div className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[#EA580C] mb-1">
-                    <KeyRound className="w-3.5 h-3.5" />
-                    <span>Account Recovery</span>
-                  </div>
-                )}
-                {mode === "reset" && (
-                  <div className="inline-flex items-center gap-1.5 text-[12px] font-medium text-emerald-600 dark:text-emerald-400 mb-1">
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>Choose New Password</span>
-                  </div>
-                )}
-                <h1 className="font-display text-[24px] sm:text-[26px] font-semibold tracking-[-0.025em] text-[#111111] dark:text-[#F5F5F5]">
-                  {mode === "signin"
-                    ? "Sign in to X-VibeBot"
-                    : mode === "signup"
-                    ? "Create your workspace"
-                    : mode === "forgot"
-                    ? "Reset your password"
-                    : "Set new password"}
-                </h1>
-                <p className="text-[13.5px] leading-relaxed text-[#52525B] dark:text-[#9E9E9E]">
-                  {mode === "signin"
-                    ? "Enter your email and password to access your studio."
-                    : mode === "signup"
-                    ? "Set up your account, then connect your X profile in the next step."
-                    : mode === "forgot"
-                    ? "Enter your account email and we'll send you instructions to reset your password."
-                    : "Enter and confirm your new secure password below."}
-                </p>
-              </div>
+              <span className="material-symbols-outlined text-[18px] shrink-0 mt-0.5">
+                {banner.kind === "error"
+                  ? "error_outline"
+                  : banner.kind === "success"
+                  ? "mark_email_read"
+                  : "info"}
+              </span>
+              <p className="font-body text-body-sm flex-1">{banner.text}</p>
+            </div>
+          )}
 
-              {/* Secondary X SSO (only for sign in & sign up) */}
-              {(mode === "signin" || mode === "signup") && (
-                <>
+          {/* Form */}
+          <form onSubmit={handleSubmit} noValidate className="flex flex-col gap-gutter-md">
+            {mode === "signup" && (
+              <div className="flex flex-col gap-gutter-xs">
+                <label
+                  htmlFor="input-name"
+                  className="font-label text-label-md text-light-on-surface dark:text-dark-on-surface flex items-center justify-between"
+                >
+                  <span>Name</span>
+                  <span className="text-light-on-surface-variant dark:text-dark-on-surface-variant font-body text-body-sm">
+                    Optional
+                  </span>
+                </label>
+                <input
+                  id="input-name"
+                  type="text"
+                  maxLength={128}
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Alex Rivera"
+                  className="w-full px-gutter-lg py-2.5 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/70 focus:outline-none focus:border-brand-violet focus:ring-1 focus:ring-brand-violet transition-colors"
+                />
+              </div>
+            )}
+
+            {mode !== "reset" && (
+              <div className="flex flex-col gap-gutter-xs">
+                <label
+                  htmlFor="input-email"
+                  className="font-label text-label-md text-light-on-surface dark:text-dark-on-surface"
+                >
+                  Email
+                </label>
+                <input
+                  id="input-email"
+                  type="email"
+                  maxLength={254}
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  onBlur={() => setEmailTouched(true)}
+                  placeholder="alex@studio.dev"
+                  className="w-full px-gutter-lg py-2.5 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/70 focus:outline-none focus:border-brand-violet focus:ring-1 focus:ring-brand-violet transition-colors"
+                />
+                {emailTouched && !emailValid && (
+                  <span className="font-body text-body-sm text-light-error dark:text-dark-error pl-2">
+                    Enter a valid email address.
+                  </span>
+                )}
+              </div>
+            )}
+
+            {mode !== "forgot" && (
+              <div className="flex flex-col gap-gutter-xs">
+                <div className="flex items-center justify-between">
+                  <label
+                    htmlFor="input-password"
+                    className="font-label text-label-md text-light-on-surface dark:text-dark-on-surface"
+                  >
+                    {mode === "reset" ? "New password" : "Password"}
+                  </label>
+                  {mode === "signin" && (
+                    <button
+                      type="button"
+                      onClick={() => switchMode("forgot")}
+                      className="font-label text-label-sm text-light-primary dark:text-dark-primary hover:underline"
+                    >
+                      Forgot password?
+                    </button>
+                  )}
+                </div>
+                <div className="relative flex items-center">
+                  <input
+                    id="input-password"
+                    type={showPassword ? "text" : "password"}
+                    minLength={6}
+                    maxLength={256}
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="At least 6 characters"
+                    className="w-full pl-gutter-lg pr-11 py-2.5 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/70 focus:outline-none focus:border-brand-violet focus:ring-1 focus:ring-brand-violet transition-colors"
+                  />
                   <button
                     type="button"
-                    onClick={handleXAuth}
-                    disabled={isXBusy || isSubmitting}
-                    className="w-full h-10 px-4 rounded-lg bg-white dark:bg-[#161616] hover:bg-[#FAFAFA] dark:hover:bg-[#1E1E1E] active:scale-[0.995] text-[#111111] dark:text-[#F5F5F5] font-medium text-[13.5px] border border-[#E4E4E7] dark:border-[#2A2A2A] transition-all flex items-center justify-center gap-2.5 disabled:opacity-60"
+                    onClick={() => setShowPassword((v) => !v)}
+                    aria-label={showPassword ? "Hide password" : "Show password"}
+                    className="absolute right-3 w-8 h-8 rounded-full flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface"
                   >
-                    {isXBusy ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <svg className="w-4 h-4 shrink-0 fill-current" viewBox="0 0 24 24">
-                        <path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" />
-                      </svg>
-                    )}
-                    <span>{mode === "signin" ? "Sign in with X" : "Sign up with X"}</span>
-                  </button>
-
-                  {/* Hairline Divider */}
-                  <div className="relative flex items-center justify-center">
-                    <div className="absolute inset-x-0 top-1/2 border-t border-[#E4E4E7] dark:border-[#242424]" />
-                    <span className="relative bg-white dark:bg-[#0E0E0E] px-3 text-[12px] text-[#A1A1AA] dark:text-[#666666]">
-                      or
+                    <span className="material-symbols-outlined text-[18px]">
+                      {showPassword ? "visibility_off" : "visibility"}
                     </span>
-                  </div>
-                </>
-              )}
-
-              {/* Email & Password Form (Sign In / Sign Up) */}
-              {(mode === "signin" || mode === "signup") && (
-                <form onSubmit={handleEmailAuth} className="space-y-4">
-                  {mode === "signup" && (
-                    <div>
-                      <label
-                        htmlFor="auth-name"
-                        className="block text-[13px] font-medium text-[#18181B] dark:text-[#E5E5E5] mb-1.5"
-                      >
-                        Full name
-                      </label>
-                      <input
-                        id="auth-name"
-                        type="text"
-                        required
-                        autoComplete="name"
-                        placeholder="Alex Rivera"
-                        value={name}
-                        onChange={(e) => setName(e.target.value)}
-                        className="w-full h-10 px-3.5 rounded-lg border border-[#E4E4E7] dark:border-[#2A2A2A] bg-white dark:bg-[#141414] text-[13.5px] text-[#111111] dark:text-[#F5F5F5] placeholder:text-[#A1A1AA] dark:placeholder:text-[#5E5E5E] focus:outline-none focus:border-[#111111] dark:focus:border-[#666666] focus:ring-2 focus:ring-[#111111]/5 dark:focus:ring-white/5 transition-all"
-                      />
-                    </div>
-                  )}
-
-                  <div>
-                    <label
-                      htmlFor="auth-email"
-                      className="block text-[13px] font-medium text-[#18181B] dark:text-[#E5E5E5] mb-1.5"
-                    >
-                      Email
-                    </label>
-                    <input
-                      id="auth-email"
-                      type="email"
-                      required
-                      autoComplete="email"
-                      placeholder="you@domain.com"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      className="w-full h-10 px-3.5 rounded-lg border border-[#E4E4E7] dark:border-[#2A2A2A] bg-white dark:bg-[#141414] text-[13.5px] text-[#111111] dark:text-[#F5F5F5] placeholder:text-[#A1A1AA] dark:placeholder:text-[#5E5E5E] focus:outline-none focus:border-[#111111] dark:focus:border-[#666666] focus:ring-2 focus:ring-[#111111]/5 dark:focus:ring-white/5 transition-all"
-                    />
-                  </div>
-
-                  <div>
-                    <div className="flex items-center justify-between mb-1.5">
-                      <label
-                        htmlFor="auth-password"
-                        className="block text-[13px] font-medium text-[#18181B] dark:text-[#E5E5E5]"
-                      >
-                        Password
-                      </label>
-                      {mode === "signin" && (
-                        <button
-                          type="button"
-                          onClick={() => switchMode("forgot")}
-                          className="text-[12px] font-medium text-[#EA580C] hover:text-[#C2410C] dark:hover:text-[#F97316] transition-colors focus-visible:outline-none focus-visible:underline"
-                        >
-                          Forgot password?
-                        </button>
-                      )}
-                    </div>
-                    <div className="relative">
-                      <input
-                        id="auth-password"
-                        type={showPassword ? "text" : "password"}
-                        required
-                        minLength={6}
-                        autoComplete={mode === "signin" ? "current-password" : "new-password"}
-                        placeholder="••••••••"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        className="w-full h-10 pl-3.5 pr-10 rounded-lg border border-[#E4E4E7] dark:border-[#2A2A2A] bg-white dark:bg-[#141414] text-[13.5px] text-[#111111] dark:text-[#F5F5F5] placeholder:text-[#A1A1AA] dark:placeholder:text-[#5E5E5E] focus:outline-none focus:border-[#111111] dark:focus:border-[#666666] focus:ring-2 focus:ring-[#111111]/5 dark:focus:ring-white/5 transition-all"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((s) => !s)}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#71717A] dark:text-[#787878] hover:text-[#111111] dark:hover:text-[#F5F5F5] transition-colors"
-                        aria-label={showPassword ? "Hide password" : "Show password"}
-                      >
-                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-
-                    {/* Password Strength Meter on Sign Up */}
-                    {mode === "signup" && (
-                      <div className="mt-2 space-y-1.5">
-                        <div className="grid grid-cols-4 gap-1.5">
-                          {[1, 2, 3, 4].map((segment) => {
-                            const active = strength.score >= segment;
-                            const barColor =
-                              !active
-                                ? "bg-[#E4E4E7] dark:bg-[#242424]"
-                                : strength.score === 1
-                                ? "bg-rose-500"
-                                : strength.score === 2
-                                ? "bg-amber-500"
-                                : "bg-emerald-500";
-                            return (
-                              <div
-                                key={segment}
-                                className={`h-1 rounded-full transition-colors duration-200 ${barColor}`}
-                              />
-                            );
-                          })}
-                        </div>
-                        <p className="text-[11.5px] text-[#71717A] dark:text-[#8E8E8E]">
-                          {strength.label}
-                        </p>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Inline Feedback Banner */}
-                  {feedback && (
-                    <motion.div
-                      initial={{ opacity: 0, y: 3 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      className={`p-3 rounded-lg text-[12.5px] leading-relaxed flex items-start gap-2.5 border ${
-                        feedback.isError
-                          ? "bg-rose-50/80 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900/50 text-rose-800 dark:text-rose-200"
-                          : "bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-200"
-                      }`}
-                    >
-                      {feedback.isError ? (
-                        <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                      ) : (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                      )}
-                      <span>{feedback.text}</span>
-                    </motion.div>
-                  )}
-
-                  {/* Single Primary Action */}
-                  <button
-                    type="submit"
-                    disabled={isSubmitting || isXBusy}
-                    className="w-full h-10 rounded-lg bg-[#111111] hover:bg-[#27272A] dark:bg-[#F5F5F5] dark:hover:bg-[#E4E4E7] active:scale-[0.995] text-white dark:text-[#111111] text-[13.5px] font-medium transition-all flex items-center justify-center gap-2 disabled:opacity-60"
-                  >
-                    {isSubmitting ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>{mode === "signin" ? "Signing in..." : "Creating workspace..."}</span>
-                      </>
-                    ) : (
-                      <span>{mode === "signin" ? "Sign in" : "Create account"}</span>
-                    )}
                   </button>
-                </form>
-              )}
-
-              {/* Forgot Password Mode Form */}
-              {mode === "forgot" && (
-                <form onSubmit={handleForgotPassword} className="space-y-4">
-                  <div>
-                    <label
-                      htmlFor="forgot-email"
-                      className="block text-[13px] font-medium text-[#18181B] dark:text-[#E5E5E5] mb-1.5"
-                    >
-                      Account email
-                    </label>
-                    <input
-                      id="forgot-email"
-                      type="email"
-                      required
-                      autoComplete="email"
-                      placeholder="you@domain.com"
-                      value={email}
-                      onChange={(e) => setEmail(e.target.value)}
-                      className="w-full h-10 px-3.5 rounded-lg border border-[#E4E4E7] dark:border-[#2A2A2A] bg-white dark:bg-[#141414] text-[13.5px] text-[#111111] dark:text-[#F5F5F5] placeholder:text-[#A1A1AA] dark:placeholder:text-[#5E5E5E] focus:outline-none focus:border-[#111111] dark:focus:border-[#666666] focus:ring-2 focus:ring-[#111111]/5 dark:focus:ring-white/5 transition-all"
-                    />
-                  </div>
-
-                  {/* Inline Feedback Banner */}
-                  {feedback && (
-                    <motion.div
-                      initial={{ opacity: 0, y: 3 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      className={`p-3 rounded-lg text-[12.5px] leading-relaxed flex items-start gap-2.5 border ${
-                        feedback.isError
-                          ? "bg-rose-50/80 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900/50 text-rose-800 dark:text-rose-200"
-                          : "bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-200"
-                      }`}
-                    >
-                      {feedback.isError ? (
-                        <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                      ) : (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                      )}
-                      <span>{feedback.text}</span>
-                    </motion.div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={isSubmitting}
-                    className="w-full h-10 rounded-lg bg-[#111111] hover:bg-[#27272A] dark:bg-[#F5F5F5] dark:hover:bg-[#E4E4E7] active:scale-[0.995] text-white dark:text-[#111111] text-[13.5px] font-medium transition-all flex items-center justify-center gap-2 disabled:opacity-60"
-                  >
-                    {isSubmitting ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Sending reset link...</span>
-                      </>
-                    ) : (
-                      <span>Send reset link</span>
-                    )}
-                  </button>
-
-                  <div className="text-center pt-2">
-                    <button
-                      type="button"
-                      onClick={() => switchMode("signin")}
-                      className="text-[12.5px] font-medium text-[#71717A] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5] transition-colors"
-                    >
-                      Remember your password?{" "}
-                      <span className="text-[#EA580C] underline font-semibold">Sign in</span>
-                    </button>
-                  </div>
-                </form>
-              )}
-
-              {/* Reset Password Form */}
-              {mode === "reset" && (
-                <form onSubmit={handleResetPassword} className="space-y-4">
-                  <div>
-                    <label
-                      htmlFor="reset-password"
-                      className="block text-[13px] font-medium text-[#18181B] dark:text-[#E5E5E5] mb-1.5"
-                    >
-                      New password
-                    </label>
-                    <div className="relative">
-                      <input
-                        id="reset-password"
-                        type={showPassword ? "text" : "password"}
-                        required
-                        minLength={6}
-                        autoComplete="new-password"
-                        placeholder="••••••••"
-                        value={password}
-                        onChange={(e) => setPassword(e.target.value)}
-                        className="w-full h-10 pl-3.5 pr-10 rounded-lg border border-[#E4E4E7] dark:border-[#2A2A2A] bg-white dark:bg-[#141414] text-[13.5px] text-[#111111] dark:text-[#F5F5F5] placeholder:text-[#A1A1AA] dark:placeholder:text-[#5E5E5E] focus:outline-none focus:border-[#111111] dark:focus:border-[#666666] focus:ring-2 focus:ring-[#111111]/5 dark:focus:ring-white/5 transition-all"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowPassword((s) => !s)}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#71717A] dark:text-[#787878] hover:text-[#111111] dark:hover:text-[#F5F5F5] transition-colors"
-                        aria-label={showPassword ? "Hide password" : "Show password"}
-                      >
-                        {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-
-                    {/* Password Strength Meter */}
-                    <div className="mt-2 space-y-1.5">
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {[1, 2, 3, 4].map((segment) => {
-                          const active = strength.score >= segment;
-                          const barColor =
-                            !active
-                              ? "bg-[#E4E4E7] dark:bg-[#242424]"
-                              : strength.score === 1
-                              ? "bg-rose-500"
-                              : strength.score === 2
-                              ? "bg-amber-500"
-                              : "bg-emerald-500";
-                          return (
-                            <div
-                              key={segment}
-                              className={`h-1 rounded-full transition-colors duration-200 ${barColor}`}
-                            />
-                          );
-                        })}
-                      </div>
-                      <p className="text-[11.5px] text-[#71717A] dark:text-[#8E8E8E]">
-                        {strength.label}
-                      </p>
-                    </div>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="reset-confirm-password"
-                      className="block text-[13px] font-medium text-[#18181B] dark:text-[#E5E5E5] mb-1.5"
-                    >
-                      Confirm new password
-                    </label>
-                    <div className="relative">
-                      <input
-                        id="reset-confirm-password"
-                        type={showConfirmPassword ? "text" : "password"}
-                        required
-                        minLength={6}
-                        autoComplete="new-password"
-                        placeholder="••••••••"
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        className="w-full h-10 pl-3.5 pr-10 rounded-lg border border-[#E4E4E7] dark:border-[#2A2A2A] bg-white dark:bg-[#141414] text-[13.5px] text-[#111111] dark:text-[#F5F5F5] placeholder:text-[#A1A1AA] dark:placeholder:text-[#5E5E5E] focus:outline-none focus:border-[#111111] dark:focus:border-[#666666] focus:ring-2 focus:ring-[#111111]/5 dark:focus:ring-white/5 transition-all"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => setShowConfirmPassword((s) => !s)}
-                        className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-[#71717A] dark:text-[#787878] hover:text-[#111111] dark:hover:text-[#F5F5F5] transition-colors"
-                        aria-label={showConfirmPassword ? "Hide confirm password" : "Show confirm password"}
-                      >
-                        {showConfirmPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                      </button>
-                    </div>
-                  </div>
-
-                  {/* Inline Feedback Banner */}
-                  {feedback && (
-                    <motion.div
-                      initial={{ opacity: 0, y: 3 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      className={`p-3 rounded-lg text-[12.5px] leading-relaxed flex items-start gap-2.5 border ${
-                        feedback.isError
-                          ? "bg-rose-50/80 dark:bg-rose-950/30 border-rose-200 dark:border-rose-900/50 text-rose-800 dark:text-rose-200"
-                          : "bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-200"
-                      }`}
-                    >
-                      {feedback.isError ? (
-                        <AlertCircle className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
-                      ) : (
-                        <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                      )}
-                      <span>{feedback.text}</span>
-                    </motion.div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={isSubmitting}
-                    className="w-full h-10 rounded-lg bg-[#111111] hover:bg-[#27272A] dark:bg-[#F5F5F5] dark:hover:bg-[#E4E4E7] active:scale-[0.995] text-white dark:text-[#111111] text-[13.5px] font-medium transition-all flex items-center justify-center gap-2 disabled:opacity-60"
-                  >
-                    {isSubmitting ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>Updating password...</span>
-                      </>
-                    ) : (
-                      <span>Update password</span>
-                    )}
-                  </button>
-
-                  <div className="text-center pt-2">
-                    <button
-                      type="button"
-                      onClick={() => switchMode("signin")}
-                      className="text-[12.5px] font-medium text-[#71717A] dark:text-[#9E9E9E] hover:text-[#111111] dark:hover:text-[#F5F5F5] transition-colors"
-                    >
-                      Cancel and return to{" "}
-                      <span className="text-[#EA580C] underline font-semibold">Sign in</span>
-                    </button>
-                  </div>
-                </form>
-              )}
-            </motion.div>
-          </AnimatePresence>
-        </main>
-
-        {/* Minimal Footer */}
-        <footer className="text-center lg:text-left text-[12px] text-[#A1A1AA] dark:text-[#666666]">
-          <span className="lg:hidden">Dedicated browser container per workspace.</span>
-        </footer>
-      </div>
-
-      {/* Features & Architecture Showcase Modal */}
-      <AnimatePresence>
-        {showFeaturesModal && (
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 sm:p-6 overflow-y-auto"
-            onClick={() => setShowFeaturesModal(false)}
-          >
-            <motion.div
-              initial={{ scale: 0.95, opacity: 0, y: 10 }}
-              animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.95, opacity: 0, y: 10 }}
-              transition={{ duration: 0.18 }}
-              onClick={(e) => e.stopPropagation()}
-              className="w-full max-w-2xl max-h-[90vh] overflow-y-auto bg-white dark:bg-[#141414] border border-[#E4E4E7] dark:border-[#262626] rounded-2xl p-6 sm:p-8 shadow-2xl space-y-6 text-[#111111] dark:text-[#F5F5F5]"
-            >
-              {/* Header */}
-              <div className="flex items-start justify-between gap-4">
-                <div className="space-y-1.5">
-                  <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-500/10 text-amber-600 dark:text-amber-400 border border-amber-500/20 text-[11px] font-medium">
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>BUILT FOR FOUNDERS, BUILDERS & CREATORS</span>
-                  </div>
-                  <h3 className="font-display text-[22px] sm:text-[24px] font-bold tracking-tight">
-                    Scale on X without sounding like an AI bot.
-                  </h3>
-                  <p className="text-[13px] text-[#52525B] dark:text-[#A1A1AA] leading-relaxed">
-                    Generic automation ruins your brand reputation. X-VibeBot uses proprietary anti-bot circadian pacing and voice-calibration so every interaction builds authentic trust.
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setShowFeaturesModal(false)}
-                  className="p-1.5 rounded-lg border border-[#E4E4E7] dark:border-[#262626] text-[#71717A] dark:text-[#8E8E8E] hover:text-[#111111] dark:hover:text-[#F5F5F5] transition-colors shrink-0"
-                  aria-label="Close modal"
-                >
-                  <CloseIcon className="w-4 h-4" />
-                </button>
-              </div>
-
-              {/* 4 Feature Pillars Grid */}
-              <div className="grid sm:grid-cols-2 gap-3 pt-2">
-                <div className="p-4 rounded-xl bg-[#F8F8F9] dark:bg-[#181818] border border-[#E4E4E7] dark:border-[#262626] space-y-2">
-                  <div className="w-8 h-8 rounded-lg bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-                    <ShieldCheck className="w-4 h-4" />
-                  </div>
-                  <h4 className="text-[14px] font-semibold text-[#111111] dark:text-[#F5F5F5]">
-                    Anti-Bot Human Pacing
-                  </h4>
-                  <p className="text-[12px] text-[#52525B] dark:text-[#9E9E9E] leading-relaxed">
-                    Never fires on rigid intervals. Randomized 45–180s human jitter delays and daily action ceilings prevent algorithmic flags.
-                  </p>
                 </div>
 
-                <div className="p-4 rounded-xl bg-[#F8F8F9] dark:bg-[#181818] border border-[#E4E4E7] dark:border-[#262626] space-y-2">
-                  <div className="w-8 h-8 rounded-lg bg-blue-500/10 text-blue-600 dark:text-blue-400 flex items-center justify-center">
-                    <Brain className="w-4 h-4" />
-                  </div>
-                  <h4 className="text-[14px] font-semibold text-[#111111] dark:text-[#F5F5F5]">
-                    Zero-Cliché Voice Engine
-                  </h4>
-                  <p className="text-[12px] text-[#52525B] dark:text-[#9E9E9E] leading-relaxed">
-                    Hard-bans 100+ AI giveaways (&quot;game-changer&quot;, &quot;spot on&quot;, &quot;delve&quot;). Continuously calibrates against your accepted edits.
-                  </p>
-                </div>
-
-                <div className="p-4 rounded-xl bg-[#F8F8F9] dark:bg-[#181818] border border-[#E4E4E7] dark:border-[#262626] space-y-2">
-                  <div className="w-8 h-8 rounded-lg bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center">
-                    <Clock className="w-4 h-4" />
-                  </div>
-                  <h4 className="text-[14px] font-semibold text-[#111111] dark:text-[#F5F5F5]">
-                    Circadian Sleep Scheduling
-                  </h4>
-                  <p className="text-[12px] text-[#52525B] dark:text-[#9E9E9E] leading-relaxed">
-                    Respects natural human rest windows. Enforces quiet hours and realistic work pauses so your account behavior matches real humans.
-                  </p>
-                </div>
-
-                <div className="p-4 rounded-xl bg-[#F8F8F9] dark:bg-[#181818] border border-[#E4E4E7] dark:border-[#262626] space-y-2">
-                  <div className="w-8 h-8 rounded-lg bg-purple-500/10 text-purple-600 dark:text-purple-400 flex items-center justify-center">
-                    <Lock className="w-4 h-4" />
-                  </div>
-                  <h4 className="text-[14px] font-semibold text-[#111111] dark:text-[#F5F5F5]">
-                    Isolated Cloud Cookie Sync
-                  </h4>
-                  <p className="text-[12px] text-[#52525B] dark:text-[#9E9E9E] leading-relaxed">
-                    Multi-tenant AES-256 encrypted browser containers keep sessions persistent without risking password leakage or cross-account contamination.
-                  </p>
-                </div>
-              </div>
-
-              {/* Head-to-Head Comparison Table */}
-              <div className="p-4 rounded-xl bg-[#FAFAFA] dark:bg-[#161616] border border-[#E4E4E7] dark:border-[#262626] space-y-3">
-                <h4 className="text-[12.5px] font-semibold uppercase tracking-wider text-[#71717A] dark:text-[#8E8E8E]">
-                  How X-VibeBot Compares to Typical Bots
-                </h4>
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-[12px]">
-                    <thead>
-                      <tr className="border-b border-[#E4E4E7] dark:border-[#262626] text-[#71717A] dark:text-[#787878]">
-                        <th className="pb-2 font-medium">Dimension</th>
-                        <th className="pb-2 font-medium text-rose-600 dark:text-rose-400">Typical ChatGPT Bot</th>
-                        <th className="pb-2 font-medium text-emerald-600 dark:text-emerald-400">X-VibeBot Studio</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-[#E4E4E7]/60 dark:divide-[#242424]">
-                      <tr>
-                        <td className="py-2 font-medium text-[#111111] dark:text-[#E5E5E5]">Reply Quality</td>
-                        <td className="py-2 text-[#71717A] dark:text-[#8E8E8E]">Generic sycophancy (&quot;Spot on!&quot;)</td>
-                        <td className="py-2 text-emerald-700 dark:text-emerald-300 font-medium">Sharp, opinionated, contextual</td>
-                      </tr>
-                      <tr>
-                        <td className="py-2 font-medium text-[#111111] dark:text-[#E5E5E5]">Execution Pacing</td>
-                        <td className="py-2 text-[#71717A] dark:text-[#8E8E8E]">Fixed cron loops (High shadowban risk)</td>
-                        <td className="py-2 text-emerald-700 dark:text-emerald-300 font-medium">45-180s randomized jitter + sleep</td>
-                      </tr>
-                      <tr>
-                        <td className="py-2 font-medium text-[#111111] dark:text-[#E5E5E5]">Voice Training</td>
-                        <td className="py-2 text-[#71717A] dark:text-[#8E8E8E]">Static prompts that sound fake</td>
-                        <td className="py-2 text-emerald-700 dark:text-emerald-300 font-medium">Adaptive delta learning from your edits</td>
-                      </tr>
-                      <tr>
-                        <td className="py-2 font-medium text-[#111111] dark:text-[#E5E5E5]">Account Control</td>
-                        <td className="py-2 text-[#71717A] dark:text-[#8E8E8E]">Uncontrolled auto-spam</td>
-                        <td className="py-2 text-emerald-700 dark:text-emerald-300 font-medium">Smart Queue + Semi-Autonomous review</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-              </div>
-
-              {/* Interactive Accordion FAQ */}
-              <div className="space-y-2">
-                <h4 className="text-[13px] font-semibold text-[#111111] dark:text-[#F5F5F5]">
-                  Frequently Asked Questions
-                </h4>
-                <div className="space-y-1.5">
-                  {FAQS.map((faq, idx) => {
-                    const isOpen = openFaqIndex === idx;
-                    return (
-                      <div
-                        key={idx}
-                        className="rounded-lg border border-[#E4E4E7] dark:border-[#262626] overflow-hidden bg-[#FAFAFA] dark:bg-[#161616]"
-                      >
-                        <button
-                          type="button"
-                          onClick={() => setOpenFaqIndex(isOpen ? null : idx)}
-                          className="w-full p-3 text-left text-[12.5px] font-medium flex items-center justify-between gap-3 text-[#111111] dark:text-[#E5E5E5] hover:bg-[#F4F4F5] dark:hover:bg-[#1E1E1E] transition-colors"
-                        >
-                          <span>{faq.q}</span>
-                          <ChevronDown
-                            className={`w-3.5 h-3.5 text-[#71717A] shrink-0 transition-transform duration-200 ${
-                              isOpen ? "rotate-180" : ""
+                {(mode === "signup" || mode === "reset") && (
+                  <div className="flex items-center gap-gutter-sm pt-1 px-1">
+                    <div className="flex-1 grid grid-cols-3 gap-1 h-1.5">
+                      {[1, 2, 3].map((seg) => {
+                        const active = strength.tier >= seg;
+                        const color =
+                          strength.tier === 1
+                            ? "bg-light-error"
+                            : strength.tier === 2
+                            ? "bg-warning"
+                            : "bg-success";
+                        return (
+                          <span
+                            key={seg}
+                            className={`rounded-full transition-colors ${
+                              active
+                                ? color
+                                : "bg-light-surface-container-high dark:bg-dark-surface-container-high"
                             }`}
                           />
-                        </button>
-                        {isOpen && (
-                          <div className="px-3 pb-3 pt-1 text-[12px] leading-relaxed text-[#52525B] dark:text-[#9E9E9E] border-t border-[#E4E4E7]/60 dark:border-[#262626]">
-                            {faq.a}
-                          </div>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
+                        );
+                      })}
+                    </div>
+                    <span className="font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      {strength.label}
+                    </span>
+                  </div>
+                )}
 
-              {/* Modal CTA */}
-              <div className="pt-2 flex flex-col sm:flex-row items-center justify-between gap-3 border-t border-[#E4E4E7] dark:border-[#262626]">
-                <div className="text-[12px] text-[#71717A] dark:text-[#8E8E8E] text-center sm:text-left">
-                  Ready to show up in niche conversations effortlessly?
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setShowFeaturesModal(false);
-                    switchMode("signup");
-                  }}
-                  className="w-full sm:w-auto h-9 px-5 rounded-lg bg-[#111111] hover:bg-[#27272A] dark:bg-[#F5F5F5] dark:hover:bg-[#E4E4E7] text-white dark:text-[#111111] font-medium text-[13px] transition-all flex items-center justify-center gap-2 shrink-0"
-                >
-                  <Sparkles className="w-3.5 h-3.5 text-amber-400 dark:text-[#EA580C]" />
-                  <span>Start Free Workspace</span>
-                </button>
+                {passwordTouched && !passwordValid && (mode === "signup" || mode === "reset") && (
+                  <span className="font-body text-body-sm text-light-error dark:text-dark-error pl-2">
+                    Use at least 6 characters.
+                  </span>
+                )}
               </div>
-            </motion.div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+            )}
+
+            {(mode === "signup" || mode === "reset") && (
+              <div className="flex flex-col gap-gutter-xs">
+                <label
+                  htmlFor="input-confirm"
+                  className="font-label text-label-md text-light-on-surface dark:text-dark-on-surface"
+                >
+                  Confirm password
+                </label>
+                <div className="relative flex items-center">
+                  <input
+                    id="input-confirm"
+                    type={showConfirmPassword ? "text" : "password"}
+                    maxLength={256}
+                    value={confirmPassword}
+                    onChange={(e) => {
+                      setConfirmPassword(e.target.value);
+                      setConfirmTouched(true);
+                    }}
+                    placeholder="Re-enter your password"
+                    className="w-full pl-gutter-lg pr-11 py-2.5 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant font-body text-body-md text-light-on-surface dark:text-dark-on-surface placeholder:text-light-on-surface-variant/70 focus:outline-none focus:border-brand-violet focus:ring-1 focus:ring-brand-violet transition-colors"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPassword((v) => !v)}
+                    aria-label={showConfirmPassword ? "Hide confirm password" : "Show confirm password"}
+                    className="absolute right-3 w-8 h-8 rounded-full flex items-center justify-center text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface"
+                  >
+                    <span className="material-symbols-outlined text-[18px]">
+                      {showConfirmPassword ? "visibility_off" : "visibility"}
+                    </span>
+                  </button>
+                </div>
+                {confirmTouched && confirmPassword && !confirmValid && (
+                  <span className="font-body text-body-sm text-light-error dark:text-dark-error pl-2">
+                    Passwords don&apos;t match.
+                  </span>
+                )}
+              </div>
+            )}
+
+            <button
+              type="submit"
+              disabled={isSubmitting}
+              className={`mt-gutter-xs w-full py-3 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-lg hover:opacity-95 active:scale-[0.99] transition-all flex items-center justify-center gap-gutter-sm ${
+                isSubmitting ? "opacity-80 cursor-wait" : ""
+              }`}
+            >
+              <span>{submitLabel}</span>
+              <span className="material-symbols-outlined text-[18px]">arrow_forward</span>
+            </button>
+
+            {(mode === "forgot" || mode === "reset") && (
+              <button
+                type="button"
+                onClick={() => switchMode("signin")}
+                className="text-center font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant hover:text-light-on-surface dark:hover:text-dark-on-surface"
+              >
+                ← Back to Sign in
+              </button>
+            )}
+          </form>
+
+          {/* Trust Reassurance */}
+          <div className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant px-gutter-lg py-gutter-md flex items-start gap-gutter-md">
+            <span className="material-symbols-outlined text-[18px] text-success shrink-0 mt-0.5">
+              verified_user
+            </span>
+            <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-pretty leading-relaxed">
+              We never ask for your X password. Sessions are encrypted and run in an isolated workspace.
+            </p>
+          </div>
+        </section>
+      </main>
+
+      {/* FOOTER */}
+      <footer className="w-full max-w-6xl mx-auto text-center">
+        <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+          Swarm · Calm X growth in your own voice
+        </p>
+      </footer>
+
+      {toastMsg && (
+        <div className="fixed bottom-6 right-6 z-50 flex items-center gap-gutter-sm px-gutter-lg py-gutter-sm rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface soft-card toast-anim">
+          <span className="w-2 h-2 rounded-full bg-brand-violet" />
+          <span className="font-body text-body-sm">{toastMsg}</span>
+        </div>
+      )}
     </div>
   );
 }

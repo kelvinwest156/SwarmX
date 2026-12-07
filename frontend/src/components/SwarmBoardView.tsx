@@ -1,39 +1,8 @@
 "use client";
 
-import React, { useEffect, useState, useCallback } from "react";
-import {
-  Bot,
-  Play,
-  Pin,
-  Trash2,
-  Plus,
-  Clock,
-  Sparkles,
-  RefreshCw,
-  CheckCircle2,
-  AlertCircle,
-  BookOpen,
-  ExternalLink,
-} from "lucide-react";
-
-interface SwarmAgent {
-  agent_name: string;
-  display_name: string;
-  role_summary: string;
-  is_enabled: boolean;
-  cron_expr: string;
-  cron_human: string;
-  timezone: string;
-  settings: Record<string, any>;
-  status: string;
-  last_run_at: string | null;
-  next_run_at: string | null;
-  last_summary: string | null;
-  last_error: string | null;
-  runs_today: number;
-  tokens_today: number;
-  cost_usd_today: number;
-}
+import React, { useEffect, useState, useCallback, useRef, useMemo } from "react";
+import SwarmBotModel, { BOT_PROFILES } from "@/components/SwarmBotModel";
+import type { SwarmAgentItem, TweetItem } from "@/types/studio";
 
 interface CronPreset {
   label: string;
@@ -63,7 +32,13 @@ interface CronPreview {
 
 interface SwarmBoardViewProps {
   apiFetch: (path: string, init?: RequestInit) => Promise<Response>;
-  notify: (msg: string, type?: "ok" | "err") => void;
+  notify: (msg: string, error?: boolean) => void;
+  pending?: TweetItem[];
+  history?: TweetItem[];
+  isXConnected?: boolean;
+  searchQuery?: string;
+  onQuickApprove?: (tweetId: string) => Promise<void> | void;
+  onGoQueue?: () => void;
 }
 
 const COMMON_TIMEZONES = [
@@ -79,31 +54,109 @@ const COMMON_TIMEZONES = [
   "Asia/Tokyo",
 ];
 
-const STATUS_BADGE: Record<string, string> = {
-  idle: "bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800/50",
-  running: "bg-sky-50 text-sky-700 border-sky-200 dark:bg-sky-950/40 dark:text-sky-300 dark:border-sky-800/50",
-  paused: "bg-slate-100 text-slate-600 border-slate-200 dark:bg-[#222] dark:text-[#A3A3A3] dark:border-[#333]",
-  error: "bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/50",
-};
+function getPriorityMeta(maxTokens: number) {
+  if (maxTokens >= 35000) {
+    return {
+      label: "High Priority",
+      cls: "bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container",
+    };
+  }
+  if (maxTokens >= 17500) {
+    return {
+      label: "Balanced",
+      cls: "bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container",
+    };
+  }
+  return {
+    label: "Light",
+    cls: "bg-light-surface-container dark:bg-dark-surface-container-high text-light-on-surface-variant dark:text-dark-on-surface-variant",
+  };
+}
 
-export default function SwarmBoardView({ apiFetch, notify }: SwarmBoardViewProps) {
-  const [agents, setAgents] = useState<SwarmAgent[]>([]);
+function shortCadence(cronExpr: string, cronHuman: string): string {
+  if (cronExpr.startsWith("*/15")) return "15m";
+  if (cronExpr.startsWith("*/30")) return "30m";
+  if (cronExpr.startsWith("*/45")) return "45m";
+  if (cronExpr.includes("*/2")) return "2h";
+  if (cronExpr.includes("10,18")) return "2x/day";
+  return cronHuman.slice(0, 10) || cronExpr;
+}
+
+function formatNextRun(iso: string | null, enabled: boolean): string {
+  if (!enabled) return "Paused";
+  if (!iso) return "Scheduled";
+  try {
+    const dt = new Date(iso.endsWith("Z") ? iso : `${iso}Z`);
+    return `Next: ${dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+  } catch {
+    return "Scheduled";
+  }
+}
+
+function matchesAgent(item: TweetItem, agentId: string): boolean {
+  const act = (item.action_type || "").toLowerCase();
+  if (agentId === "reply_guy") return act === "reply";
+  if (agentId === "commentator") return act === "comment" || act === "reply";
+  if (agentId === "curator") return act === "like" || act === "repost" || act === "quote";
+  if (agentId === "postman") return act === "original" || act === "thread";
+  return false;
+}
+
+export default function SwarmBoardView({
+  apiFetch,
+  notify,
+  pending = [],
+  history = [],
+  isXConnected = false,
+  searchQuery = "",
+  onQuickApprove,
+  onGoQueue,
+}: SwarmBoardViewProps) {
+  const [agents, setAgents] = useState<SwarmAgentItem[]>([]);
   const [presets, setPresets] = useState<CronPreset[]>([]);
   const [knowledge, setKnowledge] = useState<KnowledgeEntry[]>([]);
+  const [selectedId, setSelectedId] = useState<string>("commentator");
   const [loading, setLoading] = useState(true);
-  const [busyAgent, setBusyAgent] = useState<Record<string, boolean>>({});
-  const [cronDrafts, setCronDrafts] = useState<Record<string, string>>({});
-  const [tzDrafts, setTzDrafts] = useState<Record<string, string>>({});
-  const [vipDraft, setVipDraft] = useState("");
-  const [cronPreviews, setCronPreviews] = useState<Record<string, CronPreview>>({});
+  const [runningAgent, setRunningAgent] = useState(false);
+  const [togglingAgent, setTogglingAgent] = useState(false);
+  const [activityFilter, setActivityFilter] = useState<"All" | "Queued" | "Done">("All");
 
-  // Add Note modal/form state
+  // Token budgets keyed by agent_name (persisted in agent.settings.max_tokens_daily)
+  const [tokenBudgets, setTokenBudgets] = useState<Record<string, number>>({});
+  const tokenSaveTimerRef = useRef<NodeJS.Timeout | null>(null);
+
+  // Modals
+  const [repoModalOpen, setRepoModalOpen] = useState(false);
+  const [cronModalOpen, setCronModalOpen] = useState(false);
+
+  // Knowledge Repo add form
   const [showAddNote, setShowAddNote] = useState(false);
   const [noteTopic, setNoteTopic] = useState("");
   const [noteSummary, setNoteSummary] = useState("");
   const [noteUrl, setNoteUrl] = useState("");
   const [notePinned, setNotePinned] = useState(true);
   const [savingNote, setSavingNote] = useState(false);
+
+  // Schedule modal state
+  const [cronDraft, setCronDraft] = useState("");
+  const [tzDraft, setTzDraft] = useState("UTC");
+  const [vipDraft, setVipDraft] = useState("");
+  const [showAdvancedCron, setShowAdvancedCron] = useState(false);
+  const [cronPreview, setCronPreview] = useState<CronPreview | null>(null);
+  const [savingCron, setSavingCron] = useState(false);
+
+  // 3D Bot Mouse Physics
+  const botSvgRef = useRef<SVGSVGElement>(null);
+  const [svgTransform, setSvgTransform] = useState<string>(
+    "perspective(750px) scale(1) rotateX(0deg) rotateY(0deg)"
+  );
+  const [eyeOffset, setEyeOffset] = useState({ x: 0, y: 0 });
+  const [reactClass, setReactClass] = useState<string>("");
+  const [reactionPill, setReactionPill] = useState<string | null>(null);
+  const pillTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const holdTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const reactTimerRef = useRef<NodeJS.Timeout | null>(null);
+  const longPressRef = useRef(false);
 
   const loadData = useCallback(async () => {
     try {
@@ -113,102 +166,225 @@ export default function SwarmBoardView({ apiFetch, notify }: SwarmBoardViewProps
       ]);
       if (agentsRes.ok) {
         const data = await agentsRes.json();
-        const list: SwarmAgent[] = data.agents || [];
+        const list: SwarmAgentItem[] = data.agents || [];
         setAgents(list);
         setPresets(data.presets || []);
-        const nextCrons: Record<string, string> = {};
-        const nextTzs: Record<string, string> = {};
+        const budgets: Record<string, number> = {};
         for (const a of list) {
-          nextCrons[a.agent_name] = a.cron_expr;
-          nextTzs[a.agent_name] = a.timezone || "UTC";
-          if (a.agent_name === "curator") {
-            const vips = Array.isArray(a.settings?.vip_accounts) ? a.settings.vip_accounts : [];
-            setVipDraft(vips.join(", "));
-          }
+          const fallback = BOT_PROFILES[a.agent_name]?.defaultMaxTokens || 20000;
+          const stored = Number(a.settings?.max_tokens_daily);
+          budgets[a.agent_name] = Number.isFinite(stored) && stored >= 5000 ? stored : fallback;
         }
-        setCronDrafts(nextCrons);
-        setTzDrafts(nextTzs);
+        setTokenBudgets(budgets);
+        if (list.length > 0 && !list.some((x) => x.agent_name === selectedId)) {
+          setSelectedId(list[0].agent_name);
+        }
       }
       if (kbRes.ok) {
         const kbData = await kbRes.json();
         setKnowledge(Array.isArray(kbData) ? kbData : []);
       }
     } catch {
-      notify("Failed to load Swarm Board data", "err");
+      notify("Failed to load Swarm Board data", true);
     } finally {
       setLoading(false);
     }
-  }, [apiFetch, notify]);
+  }, [apiFetch, notify, selectedId]);
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData]);
 
-  const previewCron = async (agentName: string, cronExpr: string, tz: string) => {
+  const selectedAgent = useMemo(
+    () => agents.find((a) => a.agent_name === selectedId) || agents[0] || null,
+    [agents, selectedId]
+  );
+
+  const activeProfile = BOT_PROFILES[selectedId] || BOT_PROFILES.commentator;
+
+  const showBotReaction = useCallback((text: string, duration = 1800) => {
+    setReactionPill(text);
+    if (pillTimerRef.current) clearTimeout(pillTimerRef.current);
+    pillTimerRef.current = setTimeout(() => setReactionPill(null), duration);
+  }, []);
+
+  const playBotAnim = useCallback((cls: string, ms: number) => {
+    setReactClass("");
+    requestAnimationFrame(() => {
+      setReactClass(cls);
+      if (reactTimerRef.current) clearTimeout(reactTimerRef.current);
+      if (ms > 0) {
+        reactTimerRef.current = setTimeout(() => setReactClass(""), ms);
+      }
+    });
+  }, []);
+
+  const handleRunNow = useCallback(async () => {
+    if (!selectedAgent || runningAgent) return;
+    setRunningAgent(true);
+    try {
+      const res = await apiFetch(`/api/swarm/agents/${selectedAgent.agent_name}/run`, {
+        method: "POST",
+      });
+      const data = await res.json();
+      if (res.ok) {
+        notify(
+          `${selectedAgent.display_name} ran: ${
+            data.summary || data.message || "Queued on X session."
+          }`
+        );
+        await loadData();
+      } else {
+        notify(data.detail || `Could not run ${selectedAgent.display_name}`, true);
+      }
+    } catch {
+      notify("Error running Swarm agent", true);
+    } finally {
+      setRunningAgent(false);
+    }
+  }, [selectedAgent, runningAgent, apiFetch, notify, loadData]);
+
+  const handleToggleAgent = async () => {
+    if (!selectedAgent || togglingAgent) return;
+    setTogglingAgent(true);
+    try {
+      const nextEnabled = !selectedAgent.is_enabled;
+      const res = await apiFetch(`/api/swarm/agents/${selectedAgent.agent_name}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_enabled: nextEnabled }),
+      });
+      if (res.ok) {
+        notify(`${selectedAgent.display_name} ${nextEnabled ? "enabled" : "paused"}.`);
+        await loadData();
+      } else {
+        const err = await res.json().catch(() => ({}));
+        notify(err.detail || "Could not update agent state", true);
+      }
+    } catch {
+      notify("Failed to toggle agent", true);
+    } finally {
+      setTogglingAgent(false);
+    }
+  };
+
+  const handleTokenSliderChange = (newMax: number) => {
+    if (!selectedAgent) return;
+    const id = selectedAgent.agent_name;
+    setTokenBudgets((prev) => ({ ...prev, [id]: newMax }));
+
+    if (tokenSaveTimerRef.current) clearTimeout(tokenSaveTimerRef.current);
+    tokenSaveTimerRef.current = setTimeout(async () => {
+      try {
+        await apiFetch(`/api/swarm/agents/${id}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            settings: { ...(selectedAgent.settings || {}), max_tokens_daily: newMax },
+          }),
+        });
+      } catch {}
+    }, 350);
+  };
+
+  const openScheduleModal = () => {
+    if (!selectedAgent) return;
+    setCronDraft(selectedAgent.cron_expr);
+    setTzDraft(selectedAgent.timezone || "UTC");
+    const vips = Array.isArray(selectedAgent.settings?.vip_accounts)
+      ? selectedAgent.settings.vip_accounts
+      : [];
+    setVipDraft(vips.join(", "));
+    setCronPreview(null);
+    setShowAdvancedCron(false);
+    setCronModalOpen(true);
+  };
+
+  const previewCron = async (expr: string, tz: string) => {
     try {
       const res = await apiFetch("/api/swarm/cron/preview", {
         method: "POST",
-        body: JSON.stringify({ cron_expr: cronExpr, timezone: tz }),
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cron_expr: expr, timezone: tz }),
       });
       if (res.ok) {
-        const data: CronPreview = await res.json();
-        setCronPreviews((prev) => ({ ...prev, [agentName]: data }));
+        setCronPreview(await res.json());
       }
-    } catch {
-      // ignore transient preview error
-    }
+    } catch {}
   };
 
-  const patchAgent = async (
-    agentName: string,
-    payload: Record<string, any>,
-    successMsg?: string
-  ) => {
-    setBusyAgent((prev) => ({ ...prev, [agentName]: true }));
+  const applySchedule = async (cronExpr: string, tz = tzDraft) => {
+    if (!selectedAgent) return;
+    setSavingCron(true);
     try {
-      const res = await apiFetch(`/api/swarm/agents/${agentName}`, {
+      const payload: Record<string, unknown> = {
+        cron_expr: cronExpr,
+        timezone: tz,
+      };
+      if (selectedAgent.agent_name === "curator") {
+        payload.settings = {
+          ...(selectedAgent.settings || {}),
+          vip_accounts: vipDraft
+            .split(",")
+            .map((s) => s.trim().replace(/^@/, ""))
+            .filter(Boolean),
+        };
+      }
+      const res = await apiFetch(`/api/swarm/agents/${selectedAgent.agent_name}`, {
         method: "PATCH",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        notify(err.detail || "Failed to update agent", "err");
-        return;
-      }
-      if (successMsg) notify(successMsg, "ok");
-      await loadData();
-    } finally {
-      setBusyAgent((prev) => ({ ...prev, [agentName]: false }));
-    }
-  };
-
-  const runAgentNow = async (agentName: string) => {
-    setBusyAgent((prev) => ({ ...prev, [agentName]: true }));
-    try {
-      const res = await apiFetch(`/api/swarm/agents/${agentName}/run`, {
-        method: "POST",
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        notify(data.detail || "Failed to run agent", "err");
-      } else if (data.status === "error") {
-        notify(data.error || "Agent run encountered an error", "err");
+      if (res.ok) {
+        setCronModalOpen(false);
+        notify(`${selectedAgent.display_name} schedule updated.`);
+        await loadData();
       } else {
-        notify(data.summary || data.message || `${agentName} finished`, "ok");
+        const err = await res.json().catch(() => ({}));
+        notify(err.detail || "Invalid schedule", true);
       }
-      await loadData();
+    } catch {
+      notify("Failed to save schedule", true);
     } finally {
-      setBusyAgent((prev) => ({ ...prev, [agentName]: false }));
+      setSavingCron(false);
     }
   };
 
-  const handleAddNote = async (e: React.FormEvent) => {
+  const handleTogglePinNote = async (entry: KnowledgeEntry) => {
+    try {
+      const res = await apiFetch(`/api/swarm/knowledge/${entry.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_pinned: !entry.is_pinned }),
+      });
+      if (res.ok) {
+        await loadData();
+      }
+    } catch {
+      notify("Could not update note", true);
+    }
+  };
+
+  const handleDeleteNote = async (id: number) => {
+    try {
+      const res = await apiFetch(`/api/swarm/knowledge/${id}`, { method: "DELETE" });
+      if (res.ok) {
+        setKnowledge((prev) => prev.filter((k) => k.id !== id));
+        notify("Knowledge note removed.");
+      }
+    } catch {
+      notify("Could not remove note", true);
+    }
+  };
+
+  const handleCreateNote = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!noteTopic.trim() || !noteSummary.trim()) return;
     setSavingNote(true);
     try {
       const res = await apiFetch("/api/swarm/knowledge", {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           topic: noteTopic.trim(),
           summary: noteSummary.trim(),
@@ -218,447 +394,889 @@ export default function SwarmBoardView({ apiFetch, notify }: SwarmBoardViewProps
         }),
       });
       if (res.ok) {
-        notify("Added note to Knowledge Repo", "ok");
         setNoteTopic("");
         setNoteSummary("");
         setNoteUrl("");
         setShowAddNote(false);
+        notify("Added note to Knowledge Repo.");
         await loadData();
       } else {
-        notify("Failed to add note", "err");
+        const err = await res.json().catch(() => ({}));
+        notify(err.detail || "Could not add note", true);
       }
+    } catch {
+      notify("Failed to add note", true);
     } finally {
       setSavingNote(false);
     }
   };
 
-  const togglePinNote = async (entry: KnowledgeEntry) => {
-    const res = await apiFetch(`/api/swarm/knowledge/${entry.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ is_pinned: !entry.is_pinned }),
+  // Derive real activity items for selected bot
+  const botQueuedItems = useMemo(
+    () => pending.filter((p) => matchesAgent(p, selectedId)),
+    [pending, selectedId]
+  );
+
+  const botActivityFeed = useMemo(() => {
+    const items: Array<{
+      id: string;
+      text: string;
+      time: string;
+      state: "Queued" | "Done" | "Paused" | "Error";
+      tweetId?: string;
+    }> = [];
+
+    botQueuedItems.slice(0, 2).forEach((q) => {
+      const preview = (q.generated_text || q.tweet_text || "Draft ready").slice(0, 48);
+      items.push({
+        id: `q-${q.tweet_id}`,
+        text: preview,
+        time: "In Queue",
+        state: "Queued",
+        tweetId: q.tweet_id,
+      });
     });
-    if (res.ok) {
-      notify(entry.is_pinned ? "Unpinned note" : "Pinned note for Postman", "ok");
-      await loadData();
-    }
-  };
 
-  const deleteNote = async (id: number) => {
-    const res = await apiFetch(`/api/swarm/knowledge/${id}`, { method: "DELETE" });
-    if (res.ok) {
-      notify("Deleted note", "ok");
-      await loadData();
+    if (selectedAgent?.last_error) {
+      items.push({
+        id: "err",
+        text: selectedAgent.last_error.slice(0, 52),
+        time: "Attention",
+        state: "Error",
+      });
+    } else if (selectedAgent?.last_summary) {
+      items.push({
+        id: "sum",
+        text: selectedAgent.last_summary,
+        time: selectedAgent.last_run_at ? "Last run" : "Ready",
+        state: selectedAgent.is_enabled ? "Done" : "Paused",
+      });
     }
-  };
 
-  if (loading) {
+    history
+      .filter((h) => matchesAgent(h, selectedId))
+      .slice(0, 2)
+      .forEach((h) => {
+        items.push({
+          id: `h-${h.tweet_id}`,
+          text: (h.generated_text || h.tweet_text || h.action_type).slice(0, 48),
+          time: h.status,
+          state: "Done",
+        });
+      });
+
+    if (items.length === 0 && selectedAgent) {
+      items.push({
+        id: "idle",
+        text: selectedAgent.role_summary,
+        time: selectedAgent.is_enabled ? "Active" : "Paused",
+        state: selectedAgent.is_enabled ? "Done" : "Paused",
+      });
+    }
+
+    return items
+      .filter((u) => activityFilter === "All" || u.state === activityFilter)
+      .slice(0, 3);
+  }, [botQueuedItems, selectedAgent, history, selectedId, activityFilter]);
+
+  // Donut calculations
+  const totalMaxTokens = useMemo(
+    () =>
+      agents.reduce(
+        (sum, a) => sum + (tokenBudgets[a.agent_name] || BOT_PROFILES[a.agent_name]?.defaultMaxTokens || 20000),
+        0
+      ) || 120000,
+    [agents, tokenBudgets]
+  );
+
+  const selectedMaxTokens =
+    tokenBudgets[selectedId] || activeProfile.defaultMaxTokens || 25000;
+  const prio = getPriorityMeta(selectedMaxTokens);
+  const sliderPct = ((selectedMaxTokens - 5000) / (50000 - 5000)) * 100;
+
+  const filteredKnowledge = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return knowledge;
+    return knowledge.filter(
+      (k) =>
+        k.topic.toLowerCase().includes(q) ||
+        k.summary.toLowerCase().includes(q) ||
+        k.source_agent.toLowerCase().includes(q)
+    );
+  }, [knowledge, searchQuery]);
+
+  if (loading && agents.length === 0) {
     return (
-      <div className="py-12 text-center text-sm text-slate-500 dark:text-[#A3A3A3]">
-        Loading Swarm Board...
+      <div className="rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-xl text-center soft-card">
+        <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
+          Loading Swarm Studio...
+        </p>
       </div>
     );
   }
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-            <Bot className="w-5 h-5 text-indigo-500" />
-            Specialist Agent Swarm
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-[#A3A3A3] mt-0.5">
-            5 specialist agents sharing your single isolated X browser. Set custom 5-field cron schedules (minimum 15m interval).
-          </p>
-        </div>
-        <button
-          onClick={loadData}
-          className="btn !h-8 !px-3 text-xs border border-slate-200 dark:border-[#2E2E2E] bg-white dark:bg-[#181818] hover:bg-slate-50 dark:hover:bg-[#222] flex items-center gap-1.5"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Refresh</span>
-        </button>
-      </div>
-
-      {/* 5 Agent Cards */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {agents.map((agent) => {
-          const isBusy = Boolean(busyAgent[agent.agent_name]);
-          const cronVal = cronDrafts[agent.agent_name] ?? agent.cron_expr;
-          const tzVal = tzDrafts[agent.agent_name] ?? agent.timezone ?? "UTC";
-          const preview = cronPreviews[agent.agent_name];
-          const isCurator = agent.agent_name === "curator";
-          const autoExecute = Boolean(agent.settings?.auto_execute);
-
-          return (
-            <div
-              key={agent.agent_name}
-              className="rounded-xl border border-slate-200/80 dark:border-[#262626] bg-white dark:bg-[#141414] p-4 shadow-xs flex flex-col justify-between gap-3"
-            >
-              {/* Top Row: Name, Status, Toggle */}
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-                      {agent.display_name}
-                    </h3>
-                    <span
-                      className={`text-[10.5px] font-medium px-2 py-0.5 rounded-full border capitalize ${
-                        STATUS_BADGE[agent.status] || STATUS_BADGE.idle
-                      }`}
-                    >
-                      {agent.status}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-500 dark:text-[#A3A3A3] mt-1">
-                    {agent.role_summary}
-                  </p>
-                </div>
-
-                <label className="inline-flex items-center gap-2 cursor-pointer shrink-0">
-                  <input
-                    type="checkbox"
-                    checked={agent.is_enabled}
-                    disabled={isBusy}
-                    onChange={(e) =>
-                      patchAgent(
-                        agent.agent_name,
-                        { is_enabled: e.target.checked },
-                        `${agent.display_name} ${e.target.checked ? "enabled" : "paused"}`
-                      )
-                    }
-                    className="w-4 h-4 accent-indigo-600 rounded"
-                  />
-                  <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                    {agent.is_enabled ? "On" : "Off"}
-                  </span>
-                </label>
-              </div>
-
-              {/* KPI Strip */}
-              <div className="grid grid-cols-3 gap-2 text-center bg-slate-50 dark:bg-[#1A1A1A] rounded-lg p-2 border border-slate-100 dark:border-[#262626]">
-                <div>
-                  <div className="text-[10px] uppercase tracking-wide text-slate-400">Runs Today</div>
-                  <div className="text-xs font-semibold text-slate-800 dark:text-white">{agent.runs_today}</div>
-                </div>
-                <div>
-                  <div className="text-[10px] uppercase tracking-wide text-slate-400">Tokens Today</div>
-                  <div className="text-xs font-semibold text-slate-800 dark:text-white">
-                    {agent.tokens_today.toLocaleString()}
-                  </div>
-                </div>
-                <div>
-                  <div className="text-[10px] uppercase tracking-wide text-slate-400">Cost Today</div>
-                  <div className="text-xs font-semibold text-slate-800 dark:text-white">
-                    ${agent.cost_usd_today.toFixed(4)}
-                  </div>
-                </div>
-              </div>
-
-              {/* Curator Auto / Manual Review Switch + VIP Accounts */}
-              {isCurator && (
-                <div className="rounded-lg border border-indigo-100 dark:border-indigo-900/40 bg-indigo-50/40 dark:bg-indigo-950/20 p-2.5 space-y-2">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-medium text-slate-700 dark:text-slate-200">
-                      Curator Execution Mode
-                    </span>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() =>
-                        patchAgent(
-                          "curator",
-                          { settings: { auto_execute: !autoExecute } },
-                          !autoExecute
-                            ? "Curator switched to Auto-Like mode"
-                            : "Curator switched to Manual Review mode"
-                        )
+    <div className="flex flex-col gap-gutter-sm min-w-0">
+      {/* TOP AGENT SWITCHER + GLOBAL ACTIONS */}
+      <div className="flex flex-wrap items-center justify-between gap-gutter-sm">
+        <div className="flex flex-wrap items-center gap-1 p-1.5 rounded-full bg-light-surface-container/90 dark:bg-dark-surface-container-high/90 backdrop-blur-md border border-light-outline-variant/80 dark:border-dark-outline-variant soft-card">
+          {agents.map((a) => {
+            const prof = BOT_PROFILES[a.agent_name] || BOT_PROFILES.commentator;
+            const active = a.agent_name === selectedId;
+            return (
+              <button
+                key={a.agent_name}
+                type="button"
+                onClick={() => setSelectedId(a.agent_name)}
+                style={
+                  active
+                    ? {
+                        background: `linear-gradient(135deg, ${prof.accent}, ${prof.tabBg})`,
+                        color: "#FFFFFF",
+                        boxShadow: `0 6px 16px -4px ${prof.glow}`,
                       }
-                      className={`px-2.5 py-1 rounded-full text-[11px] font-semibold border transition-colors ${
-                        autoExecute
-                          ? "bg-emerald-600 text-white border-emerald-600"
-                          : "bg-white dark:bg-[#1E1E1E] text-slate-700 dark:text-slate-200 border-slate-300 dark:border-[#333]"
-                      }`}
-                    >
-                      {autoExecute ? "Auto-Like On" : "Manual Review"}
-                    </button>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      value={vipDraft}
-                      onChange={(e) => setVipDraft(e.target.value)}
-                      placeholder="VIP @handles (comma-separated, e.g. elonmusk, sama)"
-                      className="flex-1 text-xs px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-[#2E2E2E] bg-white dark:bg-[#141414] text-slate-900 dark:text-white"
-                    />
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => {
-                        const list = vipDraft
-                          .split(",")
-                          .map((s) => s.trim().replace(/^@/, ""))
-                          .filter(Boolean);
-                        patchAgent("curator", { settings: { vip_accounts: list } }, "Saved Curator VIP accounts");
-                      }}
-                      className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-black hover:opacity-90"
-                    >
-                      Save VIPs
-                    </button>
-                  </div>
-                </div>
-              )}
+                    : undefined
+                }
+                className={`inline-flex items-center gap-2 px-4 py-2 rounded-full font-label text-label-md transition-all duration-200 ${
+                  active
+                    ? "scale-[1.02]"
+                    : "text-light-on-surface dark:text-dark-on-surface hover:-translate-y-0.5 hover:bg-light-surface-container-lowest/90 dark:hover:bg-dark-surface-container"
+                }`}
+              >
+                <span
+                  className="w-2 h-2 rounded-full transition-all"
+                  style={
+                    active
+                      ? { backgroundColor: "#FFFFFF", boxShadow: "0 0 0 3px rgba(255,255,255,0.28)" }
+                      : { backgroundColor: prof.color, boxShadow: `0 0 0 3px ${prof.aura}` }
+                  }
+                />
+                <span>{a.display_name}</span>
+              </button>
+            );
+          })}
+        </div>
 
-              {/* Custom 5-Field Cron Editor */}
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-2">
-                  <div className="relative flex-1">
-                    <Clock className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-2" />
-                    <input
-                      type="text"
-                      value={cronVal}
-                      onChange={(e) => {
-                        const next = e.target.value;
-                        setCronDrafts((prev) => ({ ...prev, [agent.agent_name]: next }));
-                        previewCron(agent.agent_name, next, tzVal);
-                      }}
-                      placeholder="*/45 * * * *"
-                      className="w-full pl-8 pr-2.5 py-1.5 text-xs font-mono rounded-lg border border-slate-200 dark:border-[#2E2E2E] bg-slate-50 dark:bg-[#181818] text-slate-900 dark:text-white"
-                    />
-                  </div>
-                  <select
-                    value={tzVal}
-                    onChange={(e) => {
-                      const nextTz = e.target.value;
-                      setTzDrafts((prev) => ({ ...prev, [agent.agent_name]: nextTz }));
-                      previewCron(agent.agent_name, cronVal, nextTz);
-                    }}
-                    className="text-xs px-2 py-1.5 rounded-lg border border-slate-200 dark:border-[#2E2E2E] bg-slate-50 dark:bg-[#181818] text-slate-700 dark:text-slate-200"
-                  >
-                    {COMMON_TIMEZONES.map((tz) => (
-                      <option key={tz} value={tz}>
-                        {tz}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={isBusy || (preview && !preview.valid)}
-                    onClick={() =>
-                      patchAgent(
-                        agent.agent_name,
-                        { cron_expr: cronVal, timezone: tzVal },
-                        `Saved schedule for ${agent.display_name}`
-                      )
-                    }
-                    className="px-2.5 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
-                  >
-                    Save
-                  </button>
-                </div>
-
-                {/* Preset Pills */}
-                <div className="flex flex-wrap gap-1">
-                  {presets.slice(0, 5).map((p) => (
-                    <button
-                      key={p.cron}
-                      type="button"
-                      onClick={() => {
-                        setCronDrafts((prev) => ({ ...prev, [agent.agent_name]: p.cron }));
-                        previewCron(agent.agent_name, p.cron, tzVal);
-                      }}
-                      className="text-[10px] px-2 py-0.5 rounded-md bg-slate-100 dark:bg-[#202020] text-slate-600 dark:text-[#A3A3A3] hover:bg-slate-200 dark:hover:bg-[#2A2A2A]"
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Live Cron Preview / Validation */}
-                {preview ? (
-                  preview.valid ? (
-                    <div className="text-[11px] text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
-                      <CheckCircle2 className="w-3 h-3 shrink-0" />
-                      <span>{preview.human_description}</span>
-                    </div>
-                  ) : (
-                    <div className="text-[11px] text-rose-600 dark:text-rose-400 flex items-center gap-1">
-                      <AlertCircle className="w-3 h-3 shrink-0" />
-                      <span>{preview.error}</span>
-                    </div>
-                  )
-                ) : (
-                  <div className="text-[11px] text-slate-500 dark:text-[#A3A3A3]">
-                    Schedule: {agent.cron_human}
-                  </div>
-                )}
-              </div>
-
-              {/* Last Run Summary / Error + Run Now */}
-              <div className="pt-2 border-t border-slate-100 dark:border-[#242424] flex items-center justify-between gap-2">
-                <div className="text-[11px] text-slate-500 dark:text-[#A3A3A3] truncate">
-                  {agent.last_error ? (
-                    <span className="text-rose-500">{agent.last_error}</span>
-                  ) : agent.last_summary ? (
-                    agent.last_summary
-                  ) : (
-                    "No runs yet."
-                  )}
-                </div>
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => runAgentNow(agent.agent_name)}
-                  className="shrink-0 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium border border-slate-200 dark:border-[#2E2E2E] hover:bg-slate-50 dark:hover:bg-[#202020] text-slate-800 dark:text-white disabled:opacity-50"
-                >
-                  <Play className="w-3 h-3" />
-                  <span>{isBusy ? "Running..." : "Run Now"}</span>
-                </button>
-              </div>
-            </div>
-          );
-        })}
-      </div>
-
-      {/* Shared Knowledge Repo Panel */}
-      <section className="rounded-xl border border-slate-200/80 dark:border-[#262626] bg-white dark:bg-[#141414] p-4 shadow-xs space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white flex items-center gap-2">
-              <BookOpen className="w-4 h-4 text-amber-500" />
-              Shared Knowledge Repo ({knowledge.length})
-            </h3>
-            <p className="text-xs text-slate-500 dark:text-[#A3A3A3]">
-              Scout saves live trends here. Postman reads fresh or pinned notes to draft original posts.
-            </p>
+        <div className="flex items-center gap-gutter-sm">
+          <div className="hidden xl:flex items-center gap-1.5 px-gutter-md py-2 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+            <span className={`w-2 h-2 rounded-full ${isXConnected ? "bg-success" : "bg-warning"}`} />
+            <span>{isXConnected ? "1 X Session" : "X Disconnected"}</span>
           </div>
           <button
             type="button"
-            onClick={() => setShowAddNote((v) => !v)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-900 dark:bg-white text-white dark:text-black hover:opacity-90"
+            onClick={() => setRepoModalOpen(true)}
+            className="px-gutter-lg py-2 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md hover:-translate-y-0.5 transition-all"
           >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Add Note</span>
+            Knowledge Repo ({knowledge.length})
+          </button>
+          <button
+            type="button"
+            onClick={handleRunNow}
+            disabled={runningAgent}
+            className="px-gutter-lg py-2 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md active:scale-95 transition-transform inline-flex items-center gap-1.5 soft-card disabled:opacity-75"
+          >
+            <span className="material-symbols-outlined text-[18px]">play_arrow</span>
+            <span>{runningAgent ? "Running..." : "Run Now"}</span>
           </button>
         </div>
+      </div>
 
-        {showAddNote && (
-          <form
-            onSubmit={handleAddNote}
-            className="rounded-lg border border-slate-200 dark:border-[#2E2E2E] bg-slate-50 dark:bg-[#1A1A1A] p-3 space-y-2.5"
+      {/* 2-COLUMN STAGE + MODULAR INSPECTOR */}
+      <div className="grid grid-cols-1 xl:grid-cols-[1fr_380px] gap-gutter-md items-stretch">
+        {/* CENTER 3D ROBOT STAGE */}
+        <section className="rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant flex flex-col justify-between overflow-hidden relative min-h-[380px] soft-card">
+          <div className="flex items-start justify-between px-gutter-lg pt-gutter-md pb-0 z-10">
+            <div className="flex flex-col gap-0.5">
+              <div className="flex items-center gap-gutter-sm">
+                <h1 className="font-headline text-headline-lg text-light-on-surface dark:text-dark-on-surface">
+                  {selectedAgent?.display_name || "Commentator"}
+                </h1>
+                <span
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full font-label text-label-sm ${
+                    selectedAgent?.is_enabled
+                      ? "bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container"
+                      : "bg-light-surface-container dark:bg-dark-surface-container-high text-light-on-surface-variant dark:text-dark-on-surface-variant"
+                  }`}
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      selectedAgent?.is_enabled ? "bg-success" : "bg-warning"
+                    }`}
+                  />
+                  <span>{selectedAgent?.is_enabled ? "Active" : "Paused"}</span>
+                </span>
+              </div>
+              <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                {selectedAgent?.role_summary || "Drafts comments on niche posts"}
+              </p>
+            </div>
+          </div>
+
+          <div
+            className="flex-1 relative flex items-center justify-center px-gutter-lg py-2 transition-all duration-300"
+            style={{
+              background: `radial-gradient(circle at 50% 48%, ${activeProfile.aura} 0%, transparent 66%)`,
+            }}
           >
-            <input
-              type="text"
-              required
-              value={noteTopic}
-              onChange={(e) => setNoteTopic(e.target.value)}
-              placeholder="Topic or headline (e.g., Why vertical AI agents beat generic wrappers)"
-              className="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2E2E2E] bg-white dark:bg-[#141414] text-slate-900 dark:text-white"
+            {/* Floating Reaction Pill */}
+            <div
+              className={`pointer-events-none transition-all duration-200 absolute top-1 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1 rounded-full bg-light-surface-container-lowest/95 dark:bg-dark-surface-container-high/95 border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm text-light-on-surface dark:text-dark-on-surface soft-card whitespace-nowrap ${
+                reactionPill ? "opacity-100 translate-y-0" : "opacity-0 -translate-y-1"
+              }`}
+            >
+              {reactionPill || "Ready!"}
+            </div>
+
+            <SwarmBotModel
+              agentId={selectedId}
+              reactClass={reactClass}
+              svgRef={botSvgRef}
+              eyeOffset={eyeOffset}
+              svgStyle={{ transform: svgTransform }}
+              onMouseEnter={() => {
+                setSvgTransform(
+                  `perspective(750px) translateY(${activeProfile.hoverY}px) scale(${activeProfile.hoverScale}) rotateZ(${activeProfile.hoverZ}deg)`
+                );
+                showBotReaction(activeProfile.quip, 1400);
+              }}
+              onMouseMove={(e) => {
+                const el = botSvgRef.current;
+                if (!el) return;
+                const rect = el.getBoundingClientRect();
+                const nx = ((e.clientX - rect.left) / rect.width - 0.5) * 2;
+                const ny = ((e.clientY - rect.top) / rect.height - 0.5) * 2;
+                setSvgTransform(
+                  `perspective(750px) translateY(${activeProfile.hoverY}px) scale(${activeProfile.hoverScale}) rotateZ(${activeProfile.hoverZ}deg) rotateX(${(-ny * activeProfile.tiltX).toFixed(1)}deg) rotateY(${(nx * activeProfile.tiltY).toFixed(1)}deg)`
+                );
+                setEyeOffset({ x: nx * 7, y: ny * 5 });
+              }}
+              onMouseLeave={() => {
+                if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+                setReactClass("");
+                setSvgTransform("perspective(750px) translateY(0px) scale(1) rotateZ(0deg) rotateX(0deg) rotateY(0deg)");
+                setEyeOffset({ x: 0, y: 0 });
+              }}
+              onPointerDown={() => {
+                longPressRef.current = false;
+                holdTimerRef.current = setTimeout(() => {
+                  longPressRef.current = true;
+                  setReactClass("bot-react-charge");
+                  showBotReaction(activeProfile.holdMsg, 2200);
+                  setTimeout(() => {
+                    playBotAnim(activeProfile.clickCls, activeProfile.clickMs);
+                    void handleRunNow();
+                  }, 420);
+                }, 450);
+              }}
+              onPointerUp={() => {
+                if (holdTimerRef.current) clearTimeout(holdTimerRef.current);
+                if (reactClass === "bot-react-charge") setReactClass("");
+              }}
+              onClick={() => {
+                if (longPressRef.current) {
+                  longPressRef.current = false;
+                  return;
+                }
+                playBotAnim(activeProfile.clickCls, activeProfile.clickMs);
+                showBotReaction(activeProfile.clickMsg, 1600);
+              }}
+              onDoubleClick={() => {
+                playBotAnim(activeProfile.dblCls, activeProfile.dblMs);
+                showBotReaction(activeProfile.dblMsg, 1900);
+              }}
             />
-            <textarea
-              required
-              rows={3}
-              value={noteSummary}
-              onChange={(e) => setNoteSummary(e.target.value)}
-              placeholder="Key insight, stats, or angle for Postman to write about..."
-              className="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-[#2E2E2E] bg-white dark:bg-[#141414] text-slate-900 dark:text-white"
-            />
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <input
-                type="url"
-                value={noteUrl}
-                onChange={(e) => setNoteUrl(e.target.value)}
-                placeholder="Optional source URL"
-                className="flex-1 min-w-[200px] text-xs px-3 py-1.5 rounded-lg border border-slate-200 dark:border-[#2E2E2E] bg-white dark:bg-[#141414] text-slate-900 dark:text-white"
-              />
-              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={notePinned}
-                  onChange={(e) => setNotePinned(e.target.checked)}
-                />
-                Pin for Postman
-              </label>
+
+            {/* Right-side Stage Action Buttons */}
+            <div className="absolute right-4 top-1/2 -translate-y-1/2 flex flex-col gap-gutter-sm">
               <button
-                type="submit"
-                disabled={savingNote}
-                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50"
+                type="button"
+                onClick={handleRunNow}
+                title="Run Now"
+                aria-label="Run agent now"
+                className="w-9 h-9 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:border-brand-violet flex items-center justify-center soft-card transition-colors"
               >
-                {savingNote ? "Saving..." : "Save Note"}
+                <span className="material-symbols-outlined text-[18px]">play_arrow</span>
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleAgent}
+                title={selectedAgent?.is_enabled ? "Pause agent" : "Enable agent"}
+                aria-label="Toggle agent enabled"
+                className="w-9 h-9 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:border-brand-violet flex items-center justify-center soft-card transition-colors"
+              >
+                <span className="material-symbols-outlined text-[18px]">power_settings_new</span>
+              </button>
+              <button
+                type="button"
+                onClick={openScheduleModal}
+                title="Edit Schedule"
+                aria-label="Edit schedule"
+                className="w-9 h-9 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:border-brand-violet flex items-center justify-center soft-card transition-colors"
+              >
+                <span className="material-symbols-outlined text-[18px]">schedule</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setRepoModalOpen(true)}
+                title="Knowledge Repo"
+                aria-label="Open Knowledge Repo"
+                className="w-9 h-9 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:border-brand-violet flex items-center justify-center soft-card transition-colors"
+              >
+                <span className="material-symbols-outlined text-[18px]">menu_book</span>
               </button>
             </div>
-          </form>
-        )}
-
-        {knowledge.length === 0 ? (
-          <div className="py-8 text-center text-xs text-slate-500 dark:text-[#A3A3A3]">
-            Knowledge Repo is empty. Click <strong>Run Now</strong> on Scout or <strong>Add Note</strong> above.
           </div>
-        ) : (
-          <div className="divide-y divide-slate-100 dark:divide-[#242424]">
-            {knowledge.map((entry) => (
-              <div key={entry.id} className="py-3 flex items-start justify-between gap-3">
-                <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-xs font-semibold text-slate-900 dark:text-white">
-                      {entry.topic}
-                    </span>
-                    <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-[#222] text-slate-600 dark:text-[#A3A3A3] uppercase">
-                      {entry.source_agent}
-                    </span>
-                    {entry.is_pinned && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/40 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800/50">
-                        Pinned
-                      </span>
-                    )}
-                    {entry.used_by_postman && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/50 flex items-center gap-1">
-                        <Sparkles className="w-2.5 h-2.5" />
-                        Used by Postman
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-slate-600 dark:text-[#B3B3B3]">{entry.summary}</p>
-                  {entry.source_url && (
-                    <a
-                      href={entry.source_url}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="inline-flex items-center gap-1 text-[11px] text-indigo-600 dark:text-indigo-400 hover:underline"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                      Source
-                    </a>
-                  )}
-                </div>
+        </section>
+
+        {/* RIGHT INTERACTIVE BOT INSPECTOR */}
+        <aside className="flex flex-col gap-gutter-xs">
+          {/* Live Work Card */}
+          <article className="rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-sm flex flex-col gap-1.5 soft-card">
+            <header className="flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    selectedAgent?.is_enabled ? "bg-success animate-pulse" : "bg-warning"
+                  }`}
+                />
+                <span className="font-label text-label-sm uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Live Work
+                </span>
+              </div>
+              <span className="font-label text-label-sm text-light-on-secondary-container dark:text-dark-secondary tabular-nums">
+                {formatNextRun(selectedAgent?.next_run_at || null, Boolean(selectedAgent?.is_enabled))}
+              </span>
+            </header>
+            <div className="grid grid-cols-3 gap-gutter-xs">
+              <div className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low px-gutter-sm py-1.5 flex flex-col">
+                <span className="font-headline text-title-md tabular-nums">
+                  {selectedAgent?.runs_today ?? 0}
+                </span>
+                <span className="font-label text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Runs Today
+                </span>
+              </div>
+              <div className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low px-gutter-sm py-1.5 flex flex-col">
+                <span className="font-headline text-title-md tabular-nums">
+                  {botQueuedItems.length}
+                </span>
+                <span className="font-label text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  In Queue
+                </span>
+              </div>
+              <div className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low px-gutter-sm py-1.5 flex flex-col">
+                <span className="font-title text-title-sm leading-tight pt-0.5 truncate">
+                  {selectedAgent
+                    ? shortCadence(selectedAgent.cron_expr, selectedAgent.cron_human)
+                    : "45m"}
+                </span>
+                <span className="font-label text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Cadence
+                </span>
+              </div>
+            </div>
+          </article>
+
+          {/* Activity + Token Allocation Card */}
+          <article className="flex-1 rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-sm flex flex-col justify-between gap-gutter-xs soft-card">
+            {/* Bot Activity */}
+            <div className="flex flex-col gap-1.5">
+              <header className="flex items-center justify-between gap-2">
+                <span className="font-label text-label-sm uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant truncate">
+                  {selectedAgent?.display_name || "Agent"} · Activity
+                </span>
                 <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => togglePinNote(entry)}
-                    title={entry.is_pinned ? "Unpin" : "Pin for Postman"}
-                    className={`p-1.5 rounded-lg border transition-colors ${
-                      entry.is_pinned
-                        ? "border-amber-300 bg-amber-50 text-amber-600 dark:bg-amber-950/40 dark:border-amber-800"
-                        : "border-slate-200 dark:border-[#2E2E2E] text-slate-400 hover:text-slate-700 dark:hover:text-white"
-                    }`}
-                  >
-                    <Pin className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => deleteNote(entry.id)}
-                    title="Delete note"
-                    className="p-1.5 rounded-lg border border-slate-200 dark:border-[#2E2E2E] text-slate-400 hover:text-rose-600"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
+                  {(["All", "Queued", "Done"] as const).map((f) => (
+                    <button
+                      key={f}
+                      type="button"
+                      onClick={() => setActivityFilter(f)}
+                      className={`px-2 py-0.5 rounded-full font-label text-[11px] transition-colors ${
+                        activityFilter === f
+                          ? "bg-light-secondary-container dark:bg-dark-secondary-container text-light-on-secondary-container dark:text-dark-on-secondary-container"
+                          : "text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container dark:hover:bg-dark-surface-container-high"
+                      }`}
+                    >
+                      {f}
+                    </button>
+                  ))}
+                </div>
+              </header>
+
+              <div className="flex flex-col gap-1">
+                {botActivityFeed.length > 0 ? (
+                  botActivityFeed.map((u, idx) => (
+                    <div
+                      key={u.id}
+                      className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low px-gutter-sm py-1.5 flex items-center justify-between gap-2"
+                    >
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{ backgroundColor: idx === 0 ? activeProfile.color : "#94A3B8" }}
+                        />
+                        <span className="font-body text-body-sm text-light-on-surface dark:text-dark-on-surface truncate">
+                          {u.text}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span className="font-mono text-[10px] text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                          {u.time}
+                        </span>
+                        {u.state === "Queued" && u.tweetId ? (
+                          <button
+                            type="button"
+                            onClick={() => (onQuickApprove ? onQuickApprove(u.tweetId!) : onGoQueue?.())}
+                            className="px-1.5 py-0.5 rounded-full font-label text-[10px] leading-none bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container hover:opacity-85"
+                          >
+                            Approve
+                          </button>
+                        ) : (
+                          <span className="px-1.5 py-0.5 rounded-full font-label text-[10px] leading-none bg-light-surface-container dark:bg-dark-surface-container-high text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                            {u.state}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                ) : (
+                  <div className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low px-gutter-sm py-2 font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-center">
+                    No {activityFilter.toLowerCase()} items for {selectedAgent?.display_name}.
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="border-t border-light-outline-variant/60 dark:border-dark-outline-variant/60" />
+
+            {/* Token Allocation Donut */}
+            <div className="flex flex-col gap-1.5">
+              <header className="flex items-center justify-between gap-2">
+                <span className="font-label text-label-sm uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Token Allocation
+                </span>
+                <span className={`px-2 py-0.5 rounded-full font-label text-[11px] shrink-0 ${prio.cls}`}>
+                  {prio.label}
+                </span>
+              </header>
+
+              <div className="flex items-center gap-gutter-sm">
+                <div className="relative w-28 h-28 shrink-0 flex items-center justify-center">
+                  <svg viewBox="0 0 120 120" className="w-full h-full -rotate-90 overflow-visible" aria-label="Bot Token Allocations">
+                    <circle cx="60" cy="60" r="44" fill="none" stroke="rgba(128,128,148,0.14)" strokeWidth="13" />
+                    {(() => {
+                      const r = 44;
+                      const C = 2 * Math.PI * r;
+                      const gap = 8;
+                      let offset = 0;
+                      return agents.map((bot) => {
+                        const prof = BOT_PROFILES[bot.agent_name] || BOT_PROFILES.commentator;
+                        const maxT = tokenBudgets[bot.agent_name] || prof.defaultMaxTokens;
+                        const segLen = Math.max(8, (maxT / totalMaxTokens) * C - gap);
+                        const dashOffset = -offset;
+                        offset += (maxT / totalMaxTokens) * C;
+                        const isSel = bot.agent_name === selectedId;
+                        return (
+                          <circle
+                            key={bot.agent_name}
+                            cx="60"
+                            cy="60"
+                            r={r}
+                            fill="none"
+                            stroke={prof.color}
+                            strokeWidth={isSel ? 16 : 12}
+                            strokeLinecap="round"
+                            strokeDasharray={`${segLen.toFixed(2)} ${(C - segLen).toFixed(2)}`}
+                            strokeDashoffset={dashOffset.toFixed(2)}
+                            style={{
+                              cursor: "pointer",
+                              opacity: isSel ? 1 : 0.72,
+                              filter: isSel ? `drop-shadow(0 0 6px ${prof.glow})` : "none",
+                              transition: "all 260ms cubic-bezier(0.22, 1, 0.36, 1)",
+                            }}
+                            onClick={() => setSelectedId(bot.agent_name)}
+                          >
+                            <title>{`${bot.display_name}: ${maxT.toLocaleString()} max tokens`}</title>
+                          </circle>
+                        );
+                      });
+                    })()}
+                  </svg>
+                  <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center">
+                    <span className="font-headline text-title-md leading-none tabular-nums">
+                      {Math.round(totalMaxTokens / 1000)}k
+                    </span>
+                    <span className="font-label text-[9px] uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant mt-0.5">
+                      Total
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex-1 min-w-0 flex flex-col gap-0.5">
+                  {agents.map((bot) => {
+                    const prof = BOT_PROFILES[bot.agent_name] || BOT_PROFILES.commentator;
+                    const maxT = tokenBudgets[bot.agent_name] || prof.defaultMaxTokens;
+                    const isSel = bot.agent_name === selectedId;
+                    return (
+                      <button
+                        key={bot.agent_name}
+                        type="button"
+                        onClick={() => setSelectedId(bot.agent_name)}
+                        className={`w-full flex items-center justify-between gap-2 px-2.5 py-1 rounded-lg font-label text-[11px] transition-all ${
+                          isSel
+                            ? "bg-light-surface-container-low dark:bg-dark-surface-container-high ring-1 ring-light-outline-variant dark:ring-dark-outline-variant text-light-on-surface dark:text-dark-on-surface font-semibold"
+                            : "text-light-on-surface-variant dark:text-dark-on-surface-variant hover:bg-light-surface-container-low dark:hover:bg-dark-surface-container-low"
+                        }`}
+                      >
+                        <span className="flex items-center gap-1.5 min-w-0">
+                          <span className="w-2 h-2 rounded-full shrink-0" style={{ backgroundColor: prof.color }} />
+                          <span className="truncate">{bot.display_name}</span>
+                        </span>
+                        <span className="font-mono text-[10px] opacity-80 tabular-nums shrink-0">
+                          {Math.round(maxT / 1000)}k
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </div>
-            ))}
+
+              {/* Token Limit Slider */}
+              <div className="flex flex-col gap-0.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-label text-[11px] uppercase tracking-wider text-light-on-surface-variant dark:text-dark-on-surface-variant truncate">
+                    {selectedAgent?.display_name || "Agent"} Limit
+                  </span>
+                  <div className="flex items-baseline gap-1 shrink-0">
+                    <span className="font-title text-label-lg tabular-nums">
+                      {(selectedAgent?.tokens_today ?? 0).toLocaleString()}
+                    </span>
+                    <span className="font-mono text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant tabular-nums">
+                      / {selectedMaxTokens.toLocaleString()}
+                    </span>
+                  </div>
+                </div>
+                <input
+                  type="range"
+                  min={5000}
+                  max={50000}
+                  step={2500}
+                  value={selectedMaxTokens}
+                  onChange={(e) => handleTokenSliderChange(Number(e.target.value))}
+                  aria-label="Adjust max daily tokens for this bot"
+                  className="token-slider w-full"
+                  style={
+                    {
+                      "--slider-accent": activeProfile.color,
+                      background: `linear-gradient(to right, ${activeProfile.color} 0%, ${activeProfile.accent} ${sliderPct}%, rgba(128,128,148,0.22) ${sliderPct}%, rgba(128,128,148,0.22) 100%)`,
+                    } as React.CSSProperties
+                  }
+                />
+                <div className="flex items-center justify-between font-label text-[10px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  <span>5k</span>
+                  <span>25k</span>
+                  <span>50k</span>
+                </div>
+              </div>
+            </div>
+          </article>
+        </aside>
+      </div>
+
+      {/* KNOWLEDGE REPO MODAL */}
+      {repoModalOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-dark-background/45 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => setRepoModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface w-full max-w-xl soft-card modal-pop overflow-hidden my-auto"
+          >
+            <header className="flex items-center justify-between px-gutter-xl py-gutter-lg border-b border-light-outline-variant dark:border-dark-outline-variant">
+              <div>
+                <h2 className="font-headline text-title-lg">Knowledge Repo</h2>
+                <span className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Scout notes &amp; manual pins for Postman
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowAddNote((v) => !v)}
+                  className="px-gutter-md py-1.5 rounded-full bg-brand-violet text-light-on-primary font-label text-label-sm"
+                >
+                  {showAddNote ? "Cancel" : "+ Add Note"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRepoModalOpen(false)}
+                  aria-label="Close"
+                  className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-light-surface-container dark:hover:bg-dark-surface-container-high"
+                >
+                  <span className="material-symbols-outlined text-[18px]">close</span>
+                </button>
+              </div>
+            </header>
+
+            <div className="p-gutter-xl flex flex-col gap-gutter-sm max-h-[65vh] overflow-y-auto">
+              {showAddNote && (
+                <form
+                  onSubmit={handleCreateNote}
+                  className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-brand-violet/30 p-gutter-md flex flex-col gap-gutter-sm mb-2"
+                >
+                  <input
+                    type="text"
+                    required
+                    value={noteTopic}
+                    onChange={(e) => setNoteTopic(e.target.value)}
+                    placeholder="Topic or headline..."
+                    className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-3 py-1.5 text-body-sm"
+                  />
+                  <textarea
+                    rows={3}
+                    required
+                    value={noteSummary}
+                    onChange={(e) => setNoteSummary(e.target.value)}
+                    placeholder="Key facts or insight Postman can write about..."
+                    className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-3 py-1.5 text-body-sm"
+                  />
+                  <input
+                    type="url"
+                    value={noteUrl}
+                    onChange={(e) => setNoteUrl(e.target.value)}
+                    placeholder="Optional source URL..."
+                    className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-3 py-1.5 text-body-sm"
+                  />
+                  <div className="flex items-center justify-between">
+                    <label className="inline-flex items-center gap-1.5 font-label text-label-sm">
+                      <input
+                        type="checkbox"
+                        checked={notePinned}
+                        onChange={(e) => setNotePinned(e.target.checked)}
+                        className="rounded text-brand-violet"
+                      />
+                      <span>Pin forever (prevent auto-expiry)</span>
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={savingNote}
+                      className="px-gutter-lg py-1.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-sm"
+                    >
+                      {savingNote ? "Saving..." : "Save Note"}
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {filteredKnowledge.length === 0 ? (
+                <div className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low p-gutter-xl text-center">
+                  <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                    No Knowledge Repo notes yet. Run Scout or add a manual note for Postman.
+                  </p>
+                </div>
+              ) : (
+                filteredKnowledge.map((entry) => (
+                  <article
+                    key={entry.id}
+                    className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md flex items-start justify-between gap-gutter-md"
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-headline text-title-md">{entry.topic}</span>
+                        <span className="font-mono text-[11px] text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                          {entry.source_agent} · Score {entry.relevance_score}
+                        </span>
+                      </div>
+                      <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1">
+                        {entry.summary}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleTogglePinNote(entry)}
+                        className={`px-2.5 py-0.5 rounded-full font-label text-label-sm ${
+                          entry.is_pinned
+                            ? "bg-light-primary-container dark:bg-dark-primary-container text-light-on-primary-container dark:text-dark-on-primary-container"
+                            : "bg-light-surface-container dark:bg-dark-surface-container-high"
+                        }`}
+                      >
+                        {entry.is_pinned ? "Pinned" : "Pin"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteNote(entry.id)}
+                        aria-label="Delete note"
+                        className="w-7 h-7 rounded-full hover:bg-light-error-container text-light-on-surface-variant hover:text-light-error flex items-center justify-center"
+                      >
+                        <span className="material-symbols-outlined text-[16px]">delete</span>
+                      </button>
+                    </div>
+                  </article>
+                ))
+              )}
+            </div>
           </div>
-        )}
-      </section>
+        </div>
+      )}
+
+      {/* EDIT SCHEDULE MODAL */}
+      {cronModalOpen && selectedAgent && (
+        <div
+          className="fixed inset-0 z-50 bg-dark-background/45 backdrop-blur-xs flex items-center justify-center p-4 overflow-y-auto"
+          onClick={() => setCronModalOpen(false)}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface w-full max-w-md soft-card modal-pop overflow-hidden"
+          >
+            <header className="flex items-center justify-between px-gutter-xl py-gutter-lg border-b border-light-outline-variant dark:border-dark-outline-variant">
+              <div>
+                <h2 className="font-headline text-title-lg">
+                  {selectedAgent.display_name} Schedule
+                </h2>
+                <span className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                  Choose how often this bot runs
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setCronModalOpen(false)}
+                aria-label="Close"
+                className="w-8 h-8 rounded-full flex items-center justify-center hover:bg-light-surface-container dark:hover:bg-dark-surface-container-high"
+              >
+                <span className="material-symbols-outlined text-[18px]">close</span>
+              </button>
+            </header>
+
+            <div className="p-gutter-xl flex flex-col gap-gutter-md">
+              <div className="grid grid-cols-3 gap-gutter-sm">
+                {[
+                  { label: "Frequent", sub: "Every 15 min", cron: "*/15 * * * *" },
+                  { label: "Normal", sub: "Every 45 min", cron: "*/45 * * * *" },
+                  { label: "Light", sub: "Every 2 hrs", cron: "0 */2 * * *" },
+                ].map((opt) => {
+                  const active = selectedAgent.cron_expr === opt.cron;
+                  return (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      disabled={savingCron}
+                      onClick={() => applySchedule(opt.cron)}
+                      className={`py-2.5 px-2 rounded-xl border font-label text-label-md flex flex-col items-center gap-0.5 transition-all ${
+                        active
+                          ? "bg-light-primary-container dark:bg-dark-surface-container-high border-brand-violet"
+                          : "bg-light-surface-container-low dark:bg-dark-surface-container-low border-light-outline-variant dark:border-dark-outline-variant hover:border-brand-violet"
+                      }`}
+                    >
+                      <span>{opt.label}</span>
+                      <span className="text-label-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                        {opt.sub}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {selectedAgent.agent_name === "curator" && (
+                <div className="flex flex-col gap-1">
+                  <label className="font-label text-label-sm">VIP X Handles</label>
+                  <input
+                    type="text"
+                    value={vipDraft}
+                    onChange={(e) => setVipDraft(e.target.value)}
+                    placeholder="@levelsio, @karpathy"
+                    className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant px-3 py-2 text-body-sm"
+                  />
+                </div>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setShowAdvancedCron((v) => !v)}
+                className="self-start font-label text-label-sm text-light-primary dark:text-dark-primary hover:underline"
+              >
+                {showAdvancedCron ? "Hide custom cron" : "Advanced: custom 5-field cron & timezone"}
+              </button>
+
+              {showAdvancedCron && (
+                <div className="flex flex-col gap-gutter-sm rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md">
+                  <div className="grid grid-cols-2 gap-gutter-sm">
+                    <input
+                      type="text"
+                      value={cronDraft}
+                      onChange={(e) => setCronDraft(e.target.value)}
+                      placeholder="*/30 * * * *"
+                      className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-2.5 py-1.5 font-mono text-mono-xs"
+                    />
+                    <select
+                      value={tzDraft}
+                      onChange={(e) => setTzDraft(e.target.value)}
+                      className="rounded-md bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant px-2 py-1.5 text-body-sm"
+                    >
+                      {COMMON_TIMEZONES.map((tz) => (
+                        <option key={tz} value={tz}>
+                          {tz}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {presets.length > 0 && (
+                    <div className="flex flex-wrap gap-1">
+                      {presets.slice(0, 4).map((p) => (
+                        <button
+                          key={p.label}
+                          type="button"
+                          onClick={() => {
+                            setCronDraft(p.cron);
+                            void previewCron(p.cron, tzDraft);
+                          }}
+                          className="px-2 py-0.5 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant text-[11px]"
+                        >
+                          {p.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => previewCron(cronDraft, tzDraft)}
+                      className="px-3 py-1.5 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm"
+                    >
+                      Preview
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingCron}
+                      onClick={() => applySchedule(cronDraft, tzDraft)}
+                      className="px-4 py-1.5 rounded-full bg-brand-violet text-light-on-primary font-label text-label-sm"
+                    >
+                      {savingCron ? "Saving..." : "Save Cron"}
+                    </button>
+                  </div>
+                  {cronPreview && (
+                    <p
+                      className={`text-body-sm ${
+                        cronPreview.valid
+                          ? "text-light-on-secondary-container dark:text-dark-secondary"
+                          : "text-light-error dark:text-dark-error"
+                      }`}
+                    >
+                      {cronPreview.valid
+                        ? `${cronPreview.human_description}${
+                            cronPreview.next_runs?.[0] ? ` · Next: ${cronPreview.next_runs[0]}` : ""
+                          }`
+                        : cronPreview.error || "Invalid cron expression"}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

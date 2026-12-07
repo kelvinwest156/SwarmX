@@ -16,7 +16,6 @@ export default function LoginPage() {
       setTheme(effectiveTheme);
       document.documentElement.classList.toggle("dark", effectiveTheme === "dark");
 
-      // Check URL query parameters
       const params = new URLSearchParams(window.location.search);
       const modeParam = params.get("mode");
       if (modeParam === "signup") {
@@ -27,7 +26,6 @@ export default function LoginPage() {
         setInitialMode("signin");
       }
 
-      // If user landed here with a reset token by mistake, redirect to dedicated reset page
       const token = params.get("token") || params.get("reset_token");
       if (token) {
         window.location.href = `/reset-password?token=${encodeURIComponent(token)}`;
@@ -62,23 +60,21 @@ export default function LoginPage() {
 
   if (!mounted) {
     return (
-      <div className="min-h-screen bg-[#FBFBFA] dark:bg-[#0A0A0A] flex items-center justify-center">
-        <div className="w-5 h-5 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
+      <div className="min-h-screen bg-light-background dark:bg-dark-background flex items-center justify-center">
+        <div className="w-6 h-6 border-2 border-brand-violet border-t-transparent rounded-full animate-spin" />
       </div>
     );
   }
 
   return (
-    <div className={theme === "dark" ? "dark" : ""}>
-      <AuthView
-        theme={theme}
-        onToggleTheme={toggleTheme}
-        initialMode={initialMode}
-        onBack={() => {
-          window.location.href = "/";
-        }}
-        onAuthenticated={handleAuthenticated}
-      />
-    </div>
+    <AuthView
+      theme={theme}
+      onToggleTheme={toggleTheme}
+      initialMode={initialMode}
+      onBack={() => {
+        window.location.href = "/";
+      }}
+      onAuthenticated={handleAuthenticated}
+    />
   );
 }
