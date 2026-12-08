@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import Spinner from "@/components/Spinner";
-import { buildApiUrl } from "@/lib/api";
+import ExtensionSetupGuide from "@/components/ExtensionSetupGuide";
 import {
   connectViaSwarmXExtension,
   isSwarmXExtensionInstalled,
@@ -426,26 +426,7 @@ export default function ConnectAccountModal({
                     </button>
                   </div>
                 ) : (
-                  <div className="flex flex-col gap-gutter-sm">
-                    <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                      Install the lightweight <strong>SwarmX Connect</strong> extension once for 1-click auto-closing X sign-in, or switch to <strong>2. Token (Failover)</strong>.
-                    </p>
-                    <a
-                      href={buildApiUrl("/api/browser/extension.zip")}
-                      download="swarmx-connect-extension.zip"
-                      className="w-full py-2.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md inline-flex items-center justify-center gap-1.5"
-                    >
-                      <span className="material-symbols-outlined text-[16px]">download</span>
-                      <span>Download Extension (.zip)</span>
-                    </a>
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab("token")}
-                      className="w-full py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md"
-                    >
-                      Use Failover: Paste Token
-                    </button>
-                  </div>
+                  <ExtensionSetupGuide compact onUseFailover={() => setActiveTab("token")} />
                 )
               ) : (
                 <form onSubmit={handleConnectToken} className="flex flex-col gap-gutter-sm">

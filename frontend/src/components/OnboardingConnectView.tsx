@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useCallback } from "react";
 import Spinner from "@/components/Spinner";
-import { buildApiUrl } from "@/lib/api";
+import ExtensionSetupGuide from "@/components/ExtensionSetupGuide";
 import {
   connectViaSwarmXExtension,
   isSwarmXExtensionInstalled,
@@ -888,37 +888,7 @@ export default function OnboardingConnectView({
                         </div>
                       </div>
                     ) : (
-                      <div className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-sm">
-                        <p className="font-title text-title-sm">1-Click Private Window (SwarmX Extension)</p>
-                        <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                          Install the tiny SwarmX Connect extension once in Chrome/Edge/Brave to open an auto-closing X sign-in window with zero manual cookie copying.
-                        </p>
-                        <ol className="list-decimal pl-5 space-y-1 font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                          <li>Download &amp; unzip the extension package below.</li>
-                          <li>Open <code className="font-mono">chrome://extensions</code> and turn on <strong>Developer mode</strong>.</li>
-                          <li>Click <strong>Load unpacked</strong>, select the unzipped folder, then refresh this page.</li>
-                        </ol>
-                        <div className="flex flex-wrap items-center gap-gutter-sm pt-1">
-                          <a
-                            href={buildApiUrl("/api/browser/extension.zip")}
-                            download="swarmx-connect-extension.zip"
-                            className="px-gutter-lg py-2 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md inline-flex items-center gap-1.5"
-                          >
-                            <span className="material-symbols-outlined text-[16px]">download</span>
-                            <span>Download Extension (.zip)</span>
-                          </a>
-                          <button
-                            type="button"
-                            onClick={() => setXMethod("token")}
-                            className="px-gutter-md py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md"
-                          >
-                            Use Failover: Paste Token →
-                          </button>
-                        </div>
-                        <p className="font-body text-body-sm text-light-on-surface-variant/80 dark:text-dark-on-surface-variant/80 pt-1">
-                          On mobile? Connect once on desktop Chrome/Edge, or tap <strong>Use Failover: Paste Token</strong>.
-                        </p>
-                      </div>
+                      <ExtensionSetupGuide onUseFailover={() => setXMethod("token")} />
                     )
                   ) : (
                     <div className="flex flex-col gap-gutter-sm">
