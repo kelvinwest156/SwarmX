@@ -2,6 +2,7 @@
 
 import React, { useMemo, useState } from "react";
 import type { AgentStatus, TweetItem } from "@/types/studio";
+import Spinner from "@/components/Spinner";
 
 interface QueueViewProps {
   pending: TweetItem[];
@@ -216,17 +217,19 @@ export default function QueueView({
                 type="button"
                 onClick={onClearStale}
                 disabled={busy.clear_stale}
-                className="px-gutter-md py-2 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:border-brand-violet transition-colors"
+                className="inline-flex items-center gap-1.5 px-gutter-md py-2 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:border-brand-violet transition-colors disabled:opacity-70"
               >
-                {busy.clear_stale ? "Clearing..." : "Clear Stale"}
+                {busy.clear_stale && <Spinner className="w-3 h-3" />}
+                <span>{busy.clear_stale ? "Clearing..." : "Clear Stale"}</span>
               </button>
               <button
                 type="button"
                 onClick={onClearAll}
                 disabled={busy.clear_all}
-                className="px-gutter-md py-2 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:border-light-error hover:text-light-error transition-colors"
+                className="inline-flex items-center gap-1.5 px-gutter-md py-2 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:border-light-error hover:text-light-error transition-colors disabled:opacity-70"
               >
-                {busy.clear_all ? "Dismissing..." : "Clear All"}
+                {busy.clear_all && <Spinner className="w-3 h-3" />}
+                <span>{busy.clear_all ? "Dismissing..." : "Clear All"}</span>
               </button>
             </>
           )}
@@ -415,9 +418,10 @@ export default function QueueView({
                           type="button"
                           disabled={isPosting}
                           onClick={() => onApprove(item.tweet_id, false, Boolean(item.should_like))}
-                          className="px-gutter-lg py-1.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md active:scale-95 transition-transform disabled:opacity-70"
+                          className="inline-flex items-center justify-center gap-1.5 px-gutter-lg py-1.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md active:scale-95 transition-transform disabled:opacity-70"
                         >
-                          {isPosting ? "Posting..." : "Post Now"}
+                          {isPosting && <Spinner className="w-3.5 h-3.5" />}
+                          <span>{isPosting ? "Posting..." : "Post Now"}</span>
                         </button>
                       </div>
                     </div>
@@ -549,18 +553,20 @@ export default function QueueView({
                           type="button"
                           disabled={Boolean(busy[`v_${activeItem.tweet_id}`])}
                           onClick={() => onGenerateAngles(activeItem.tweet_id)}
-                          className="px-2.5 py-1 rounded-full bg-light-surface-container dark:bg-dark-surface-container-high hover:bg-light-primary-container dark:hover:bg-dark-surface-container-highest font-label text-label-sm transition-colors"
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-light-surface-container dark:bg-dark-surface-container-high hover:bg-light-primary-container dark:hover:bg-dark-surface-container-highest font-label text-label-sm transition-colors disabled:opacity-70"
                         >
-                          {busy[`v_${activeItem.tweet_id}`] ? "Generating..." : "Generate 3 Angles"}
+                          {busy[`v_${activeItem.tweet_id}`] && <Spinner className="w-3 h-3" />}
+                          <span>{busy[`v_${activeItem.tweet_id}`] ? "Generating..." : "Generate 3 Angles"}</span>
                         </button>
                       )}
                       <button
                         type="button"
                         disabled={Boolean(busy[`r_${activeItem.tweet_id}`])}
                         onClick={() => onRegenerate(activeItem.tweet_id)}
-                        className="px-2.5 py-1 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:border-brand-violet"
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-sm hover:border-brand-violet disabled:opacity-70"
                       >
-                        {busy[`r_${activeItem.tweet_id}`] ? "Rewriting..." : "Rewrite"}
+                        {busy[`r_${activeItem.tweet_id}`] && <Spinner className="w-3 h-3" />}
+                        <span>{busy[`r_${activeItem.tweet_id}`] ? "Rewriting..." : "Rewrite"}</span>
                       </button>
                     </div>
 
@@ -698,9 +704,10 @@ export default function QueueView({
               <button
                 type="submit"
                 disabled={creating !== null}
-                className="w-full py-2.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-lg active:scale-95 transition-transform disabled:opacity-75"
+                className="w-full py-2.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-lg active:scale-95 transition-transform inline-flex items-center justify-center gap-1.5 disabled:opacity-75"
               >
-                {creating ? "Creating..." : "Create"}
+                {creating !== null && <Spinner className="w-4 h-4" />}
+                <span>{creating ? "Creating..." : "Create"}</span>
               </button>
             </div>
           </form>

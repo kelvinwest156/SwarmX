@@ -10,6 +10,7 @@ import {
   updateUserPassword,
 } from "@/lib/supabase";
 import { buildApiUrl } from "@/lib/api";
+import Spinner from "@/components/Spinner";
 
 interface AuthViewProps {
   onAuthenticated?: (
@@ -638,8 +639,9 @@ export default function AuthView({
                 isSubmitting ? "opacity-80 cursor-wait" : ""
               }`}
             >
+              {isSubmitting && <Spinner className="w-4 h-4" />}
               <span>{submitLabel}</span>
-              <span className="material-symbols-outlined text-[18px]">arrow_forward</span>
+              {!isSubmitting && <span className="material-symbols-outlined text-[18px]">arrow_forward</span>}
             </button>
 
             {(mode === "forgot" || mode === "reset") && (

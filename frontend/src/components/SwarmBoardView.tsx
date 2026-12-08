@@ -3,6 +3,7 @@
 import React, { useEffect, useState, useCallback, useRef, useMemo } from "react";
 import SwarmBotModel, { BOT_PROFILES } from "@/components/SwarmBotModel";
 import type { SwarmAgentItem, TweetItem } from "@/types/studio";
+import Spinner from "@/components/Spinner";
 
 interface CronPreset {
   label: string;
@@ -519,7 +520,8 @@ export default function SwarmBoardView({
 
   if (loading && agents.length === 0) {
     return (
-      <div className="rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-xl text-center soft-card">
+      <div className="rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-xl flex flex-col items-center justify-center gap-2.5 soft-card">
+        <Spinner className="w-5 h-5 text-brand-violet" />
         <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
           Loading SwarmX Studio...
         </p>
@@ -587,7 +589,11 @@ export default function SwarmBoardView({
             disabled={runningAgent}
             className="px-gutter-lg py-2 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md active:scale-95 transition-transform inline-flex items-center gap-1.5 soft-card disabled:opacity-75"
           >
-            <span className="material-symbols-outlined text-[18px]">play_arrow</span>
+            {runningAgent ? (
+              <Spinner className="w-4 h-4" />
+            ) : (
+              <span className="material-symbols-outlined text-[18px]">play_arrow</span>
+            )}
             <span>{runningAgent ? "Running..." : "Run Now"}</span>
           </button>
         </div>
@@ -703,11 +709,16 @@ export default function SwarmBoardView({
               <button
                 type="button"
                 onClick={handleRunNow}
+                disabled={runningAgent}
                 title="Run Now"
                 aria-label="Run agent now"
-                className="w-9 h-9 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:border-brand-violet flex items-center justify-center soft-card transition-colors"
+                className="w-9 h-9 rounded-full bg-light-surface-container-lowest dark:bg-dark-surface-container-high border border-light-outline-variant dark:border-dark-outline-variant text-light-on-surface dark:text-dark-on-surface hover:border-brand-violet flex items-center justify-center soft-card transition-colors disabled:opacity-70"
               >
-                <span className="material-symbols-outlined text-[18px]">play_arrow</span>
+                {runningAgent ? (
+                  <Spinner className="w-4 h-4 text-brand-violet" />
+                ) : (
+                  <span className="material-symbols-outlined text-[18px]">play_arrow</span>
+                )}
               </button>
               <button
                 type="button"
@@ -1073,9 +1084,10 @@ export default function SwarmBoardView({
                     <button
                       type="submit"
                       disabled={savingNote}
-                      className="px-gutter-lg py-1.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-sm"
+                      className="inline-flex items-center justify-center gap-1.5 px-gutter-lg py-1.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-sm disabled:opacity-75"
                     >
-                      {savingNote ? "Saving..." : "Save Note"}
+                      {savingNote && <Spinner className="w-3 h-3" />}
+                      <span>{savingNote ? "Saving..." : "Save Note"}</span>
                     </button>
                   </div>
                 </form>
@@ -1263,9 +1275,10 @@ export default function SwarmBoardView({
                       type="button"
                       disabled={savingCron}
                       onClick={() => applySchedule(cronDraft, tzDraft)}
-                      className="px-4 py-1.5 rounded-full bg-brand-violet text-light-on-primary font-label text-label-sm"
+                      className="inline-flex items-center justify-center gap-1.5 px-4 py-1.5 rounded-full bg-brand-violet text-light-on-primary font-label text-label-sm disabled:opacity-75"
                     >
-                      {savingCron ? "Saving..." : "Save Cron"}
+                      {savingCron && <Spinner className="w-3 h-3" />}
+                      <span>{savingCron ? "Saving..." : "Save Cron"}</span>
                     </button>
                   </div>
                   {cronPreview && (

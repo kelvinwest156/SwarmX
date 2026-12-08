@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
+  Loader2,
   LogOut,
   Power,
   RefreshCw,
@@ -765,9 +766,10 @@ export default function SuperAdminPortalPage() {
                     <button
                       type="submit"
                       disabled={savingGuardrails}
-                      className="inline-flex h-9 items-center justify-center rounded-md bg-ink px-4 text-sm font-medium text-canvas hover:opacity-90 disabled:opacity-50"
+                      className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md bg-ink px-4 text-sm font-medium text-canvas hover:opacity-90 disabled:opacity-70"
                     >
-                      {savingGuardrails ? "Saving..." : "Save defaults"}
+                      {savingGuardrails && <Loader2 className="size-3.5 animate-spin" />}
+                      <span>{savingGuardrails ? "Saving..." : "Save defaults"}</span>
                     </button>
                   </div>
                 </form>
@@ -960,8 +962,8 @@ export default function SuperAdminPortalPage() {
 
               {loading ? (
                 <div className="space-y-2 p-5">
-                  <div className="h-9 w-full rounded bg-line/50" />
-                  <div className="h-9 w-full rounded bg-line/40" />
+                  <div className="h-9 w-full animate-pulse rounded bg-line/50" />
+                  <div className="h-9 w-full animate-pulse rounded bg-line/40" />
                 </div>
               ) : !browsers?.workers.length ? (
                 <div className="px-5 py-10 text-center">
@@ -1188,7 +1190,7 @@ function CreatorsLedgerSection({
       {loading ? (
         <div className="space-y-2 p-5">
           {[0, 1, 2].map((i) => (
-            <div key={i} className="h-11 w-full rounded bg-line/45" />
+            <div key={i} className="h-11 w-full animate-pulse rounded bg-line/45" />
           ))}
         </div>
       ) : users.length === 0 ? (

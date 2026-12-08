@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import Spinner from "@/components/Spinner";
 
 interface PlanItem {
   id: string;
@@ -122,9 +123,10 @@ export default function BillingModal({
 
         <div className="p-gutter-xl">
           {loading ? (
-            <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-center py-8">
-              Loading plans...
-            </p>
+            <div className="flex flex-col items-center justify-center gap-2.5 py-10 text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              <Spinner className="w-5 h-5 text-brand-violet" />
+              <p className="font-body text-body-sm">Loading plans...</p>
+            </div>
           ) : (
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-gutter-md">
               {plans.map((plan) => {
@@ -169,17 +171,20 @@ export default function BillingModal({
                         type="button"
                         disabled={isCurrent || busyPlan !== null}
                         onClick={() => handleUpgrade(plan.id)}
-                        className={`w-full py-2 rounded-full font-label text-label-md transition-all ${
+                        className={`w-full py-2 rounded-full font-label text-label-md transition-all inline-flex items-center justify-center gap-1.5 ${
                           isCurrent
                             ? "bg-light-surface-container dark:bg-dark-surface-container-high opacity-60 cursor-default"
-                            : "bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary hover:opacity-95"
+                            : "bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary hover:opacity-95 disabled:opacity-75"
                         }`}
                       >
-                        {isCurrent
-                          ? "Current Plan"
-                          : busyPlan === plan.id
-                          ? "Opening..."
-                          : `Choose ${plan.name}`}
+                        {busyPlan === plan.id && <Spinner className="w-3.5 h-3.5" />}
+                        <span>
+                          {isCurrent
+                            ? "Current Plan"
+                            : busyPlan === plan.id
+                            ? "Opening..."
+                            : `Choose ${plan.name}`}
+                        </span>
                       </button>
                     )}
                   </article>

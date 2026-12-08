@@ -2,6 +2,7 @@
 
 import React, { useState } from "react";
 import type { AgentConfig, AgentStatus } from "@/types/studio";
+import Spinner from "@/components/Spinner";
 
 interface SettingsViewProps {
   status: AgentStatus | null;
@@ -106,9 +107,10 @@ export default function SettingsView({
             type="button"
             onClick={onSaveSettings}
             disabled={busy.save}
-            className="px-gutter-xl py-2 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md active:scale-95 transition-transform disabled:opacity-75"
+            className="inline-flex items-center justify-center gap-1.5 px-gutter-xl py-2 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md active:scale-95 transition-transform disabled:opacity-75"
           >
-            {busy.save ? "Saving..." : "Save Changes"}
+            {busy.save && <Spinner className="w-3.5 h-3.5" />}
+            <span>{busy.save ? "Saving..." : "Save Changes"}</span>
           </button>
         </div>
       </div>
@@ -322,9 +324,10 @@ export default function SettingsView({
                     type="button"
                     onClick={onVerifyKey}
                     disabled={busy.key}
-                    className="px-gutter-lg py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md hover:border-brand-violet"
+                    className="inline-flex items-center justify-center gap-1.5 px-gutter-lg py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md hover:border-brand-violet disabled:opacity-70"
                   >
-                    {busy.key ? "Verifying..." : "Verify Key"}
+                    {busy.key && <Spinner className="w-3.5 h-3.5" />}
+                    <span>{busy.key ? "Verifying..." : "Verify Key"}</span>
                   </button>
                 </div>
               </div>

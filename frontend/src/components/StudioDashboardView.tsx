@@ -8,6 +8,7 @@ import type {
   SwarmAgentItem,
   TweetItem,
 } from "@/types/studio";
+import Spinner from "@/components/Spinner";
 
 interface StudioDashboardViewProps {
   status: AgentStatus | null;
@@ -306,14 +307,18 @@ export default function StudioDashboardView({
             type="button"
             onClick={onToggleAgent}
             disabled={togglingAgent}
-            className="inline-flex items-center gap-1.5 px-gutter-md py-2 rounded-DEFAULT bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md hover:-translate-y-0.5 transition-all"
+            className="inline-flex items-center gap-1.5 px-gutter-md py-2 rounded-DEFAULT bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md hover:-translate-y-0.5 transition-all disabled:opacity-75"
           >
-            <span
-              className={`w-2 h-2 rounded-full ${
-                status?.is_active ? "bg-success animate-pulse" : "bg-warning"
-              }`}
-            />
-            <span>{status?.is_active ? "Studio Active" : "Studio Paused"}</span>
+            {togglingAgent ? (
+              <Spinner className="w-3 h-3 text-brand-violet" />
+            ) : (
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  status?.is_active ? "bg-success animate-pulse" : "bg-warning"
+                }`}
+              />
+            )}
+            <span>{togglingAgent ? "Updating..." : status?.is_active ? "Studio Active" : "Studio Paused"}</span>
           </button>
 
           <button
@@ -331,7 +336,11 @@ export default function StudioDashboardView({
             disabled={scanning}
             className="inline-flex items-center gap-1.5 px-gutter-lg py-2 rounded-DEFAULT bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md hover:opacity-95 active:scale-95 transition-all disabled:opacity-75"
           >
-            <span className="material-symbols-outlined text-[16px]">radar</span>
+            {scanning ? (
+              <Spinner className="w-3.5 h-3.5" />
+            ) : (
+              <span className="material-symbols-outlined text-[16px]">radar</span>
+            )}
             <span>{scanning ? "Scanning..." : "Scan Feed Now"}</span>
           </button>
         </div>
@@ -617,8 +626,9 @@ export default function StudioDashboardView({
                 );
               })
             ) : (
-              <div className="rounded-DEFAULT bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg text-center">
-                <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+              <div className="rounded-DEFAULT bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex items-center justify-center gap-2 text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                <Spinner className="w-4 h-4 text-brand-violet" />
+                <p className="font-body text-body-sm">
                   Loading Swarm worker status...
                 </p>
               </div>
@@ -681,9 +691,10 @@ export default function StudioDashboardView({
                 type="button"
                 onClick={handleDraftRadar}
                 disabled={draftingRadar}
-                className="px-gutter-md py-1.5 rounded-full bg-brand-violet text-light-on-primary font-label text-label-sm hover:opacity-95 active:scale-95 transition-all shrink-0 disabled:opacity-70"
+                className="inline-flex items-center gap-1.5 px-gutter-md py-1.5 rounded-full bg-brand-violet text-light-on-primary font-label text-label-sm hover:opacity-95 active:scale-95 transition-all shrink-0 disabled:opacity-70"
               >
-                {draftingRadar ? "Drafting..." : "Draft Post"}
+                {draftingRadar && <Spinner className="w-3 h-3" />}
+                <span>{draftingRadar ? "Drafting..." : "Draft Post"}</span>
               </button>
             ) : (
               <button

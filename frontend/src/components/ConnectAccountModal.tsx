@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import Spinner from "@/components/Spinner";
 
 interface ConnectAccountModalProps {
   isOpen: boolean;
@@ -282,17 +283,19 @@ export default function ConnectAccountModal({
                   type="button"
                   onClick={handleDisconnect}
                   disabled={isDisconnecting}
-                  className="px-gutter-md py-2 rounded-full border border-light-error/30 text-light-error dark:text-dark-error font-label text-label-md"
+                  className="inline-flex items-center justify-center gap-1.5 px-gutter-md py-2 rounded-full border border-light-error/30 text-light-error dark:text-dark-error font-label text-label-md disabled:opacity-70"
                 >
-                  {isDisconnecting ? "Disconnecting..." : "Disconnect"}
+                  {isDisconnecting && <Spinner className="w-3.5 h-3.5" />}
+                  <span>{isDisconnecting ? "Disconnecting..." : "Disconnect"}</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleVerify}
                   disabled={isVerifying}
-                  className="px-gutter-lg py-2 rounded-full bg-brand-violet text-light-on-primary font-label text-label-md active:scale-95 transition-transform"
+                  className="inline-flex items-center justify-center gap-1.5 px-gutter-lg py-2 rounded-full bg-brand-violet text-light-on-primary font-label text-label-md active:scale-95 transition-transform disabled:opacity-75"
                 >
-                  {isVerifying ? "Checking..." : "Re-check Session"}
+                  {isVerifying && <Spinner className="w-3.5 h-3.5" />}
+                  <span>{isVerifying ? "Checking..." : "Re-check Session"}</span>
                 </button>
               </div>
             </>
@@ -341,9 +344,10 @@ export default function ConnectAccountModal({
                     type="button"
                     onClick={handleVerify}
                     disabled={isVerifying}
-                    className="w-full py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md"
+                    className="w-full py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md inline-flex items-center justify-center gap-1.5 disabled:opacity-70"
                   >
-                    {isVerifying ? "Checking..." : "Verify X Connection"}
+                    {isVerifying && <Spinner className="w-3.5 h-3.5" />}
+                    <span>{isVerifying ? "Checking..." : "Verify X Connection"}</span>
                   </button>
                 </div>
               ) : (
@@ -377,9 +381,10 @@ export default function ConnectAccountModal({
                   <button
                     type="submit"
                     disabled={isConnectingToken}
-                    className="w-full py-2.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md"
+                    className="w-full py-2.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md inline-flex items-center justify-center gap-1.5 disabled:opacity-75"
                   >
-                    {isConnectingToken ? "Connecting..." : "Connect Session"}
+                    {isConnectingToken && <Spinner className="w-3.5 h-3.5" />}
+                    <span>{isConnectingToken ? "Connecting..." : "Connect Session"}</span>
                   </button>
                 </form>
               )}

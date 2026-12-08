@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { Eye, EyeOff } from "lucide-react";
+import { Eye, EyeOff, Loader2 } from "lucide-react";
 import {
   AdminApiError,
   AdminLoginResponse,
@@ -144,9 +144,10 @@ export default function AdminLoginPage() {
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="inline-flex h-9 w-full items-center justify-center rounded-md bg-ink px-4 text-sm font-medium text-canvas hover:opacity-90 disabled:opacity-50"
+                  className="inline-flex h-9 w-full items-center justify-center gap-2 rounded-md bg-ink px-4 text-sm font-medium text-canvas hover:opacity-90 disabled:opacity-70"
                 >
-                  {submitting ? "Signing in..." : "Sign in to portal"}
+                  {submitting && <Loader2 className="size-4 animate-spin" />}
+                  <span>{submitting ? "Signing in..." : "Sign in to portal"}</span>
                 </button>
 
                 {error && (

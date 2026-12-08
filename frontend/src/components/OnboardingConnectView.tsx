@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback } from "react";
+import Spinner from "@/components/Spinner";
 
 interface OnboardingConnectViewProps {
   userEmail?: string | null;
@@ -780,17 +781,19 @@ export default function OnboardingConnectView({
                           type="button"
                           onClick={handleLaunchBrowser}
                           disabled={windowOpened}
-                          className="px-gutter-lg py-2 rounded-full bg-brand-violet text-light-on-primary font-label text-label-md disabled:opacity-70"
+                          className="px-gutter-lg py-2 rounded-full bg-brand-violet text-light-on-primary font-label text-label-md inline-flex items-center gap-1.5 disabled:opacity-75"
                         >
-                          {windowOpened ? "Waiting for sign-in..." : "Open sign-in window"}
+                          {windowOpened && <Spinner className="w-3.5 h-3.5" />}
+                          <span>{windowOpened ? "Waiting for sign-in..." : "Open sign-in window"}</span>
                         </button>
                         <button
                           type="button"
                           onClick={handleVerifySession}
                           disabled={verifyingX}
-                          className="px-gutter-md py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md"
+                          className="px-gutter-md py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md inline-flex items-center gap-1.5 disabled:opacity-70"
                         >
-                          {verifyingX ? "Checking..." : "Verify"}
+                          {verifyingX && <Spinner className="w-3.5 h-3.5" />}
+                          <span>{verifyingX ? "Checking..." : "Verify"}</span>
                         </button>
                       </div>
                     </div>
@@ -811,9 +814,10 @@ export default function OnboardingConnectView({
                           type="button"
                           onClick={handleConnectToken}
                           disabled={connectingX}
-                          className="px-gutter-lg py-2 rounded-full bg-brand-violet text-light-on-primary font-label text-label-md shrink-0 disabled:opacity-70"
+                          className="px-gutter-lg py-2 rounded-full bg-brand-violet text-light-on-primary font-label text-label-md shrink-0 inline-flex items-center gap-1.5 disabled:opacity-75"
                         >
-                          {connectingX ? "Connecting..." : "Connect"}
+                          {connectingX && <Spinner className="w-3.5 h-3.5" />}
+                          <span>{connectingX ? "Connecting..." : "Connect"}</span>
                         </button>
                       </div>
                       <details className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-md text-body-sm">
@@ -1362,8 +1366,9 @@ export default function OnboardingConnectView({
                   disabled={launching}
                   className="px-gutter-xl py-2.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-lg hover:opacity-95 active:scale-95 transition-all inline-flex items-center gap-1.5 disabled:opacity-75"
                 >
+                  {launching && <Spinner className="w-4 h-4" />}
                   <span>{launching ? "Launching..." : meta.next}</span>
-                  <span className="material-symbols-outlined text-[18px]">arrow_forward</span>
+                  {!launching && <span className="material-symbols-outlined text-[18px]">arrow_forward</span>}
                 </button>
               </div>
             </footer>

@@ -1,6 +1,7 @@
 "use client";
 
 import * as AlertDialog from "@radix-ui/react-alert-dialog";
+import { Loader2 } from "lucide-react";
 import { cn } from "@/lib/cn";
 
 export interface ConfirmDialogProps {
@@ -56,13 +57,14 @@ export function ConfirmDialog({
                   void onConfirm();
                 }}
                 className={cn(
-                  "inline-flex h-9 items-center justify-center rounded-md px-3.5 text-sm font-medium text-white disabled:opacity-50",
+                  "inline-flex h-9 items-center justify-center gap-1.5 rounded-md px-3.5 text-sm font-medium text-white disabled:opacity-70",
                   tone === "danger" && "bg-red-600 hover:bg-red-700",
                   tone === "warning" && "bg-amber-600 hover:bg-amber-700",
                   tone === "default" && "bg-emerald-600 hover:bg-emerald-700"
                 )}
               >
-                {busy ? "Working..." : confirmLabel}
+                {busy && <Loader2 className="size-3.5 animate-spin" />}
+                <span>{busy ? "Working..." : confirmLabel}</span>
               </button>
             </AlertDialog.Action>
           </div>

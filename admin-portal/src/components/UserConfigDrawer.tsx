@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { X, Power, ShieldAlert, ShieldCheck } from "lucide-react";
+import { X, Power, ShieldAlert, ShieldCheck, Loader2 } from "lucide-react";
 import {
   AdminApiError,
   AdminUserSummary,
@@ -448,9 +448,10 @@ export function UserConfigDrawer({
                   <button
                     type="submit"
                     disabled={saving}
-                    className="inline-flex h-9 items-center justify-center rounded-md bg-ink px-4 text-sm font-medium text-canvas hover:opacity-90 disabled:opacity-50"
+                    className="inline-flex h-9 items-center justify-center gap-1.5 rounded-md bg-ink px-4 text-sm font-medium text-canvas hover:opacity-90 disabled:opacity-70"
                   >
-                    {saving ? "Saving..." : "Save limits"}
+                    {saving && <Loader2 className="size-3.5 animate-spin" />}
+                    <span>{saving ? "Saving..." : "Save limits"}</span>
                   </button>
                 </div>
               </div>
