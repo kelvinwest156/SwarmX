@@ -143,7 +143,7 @@ export default function SettingsView({
               onChange={(e) => setSmartQuery(e.target.checked)}
               className="rounded text-brand-violet focus:ring-brand-violet"
             />
-            <span>Smart Query — let Swarm explore fresh angles around your niche</span>
+            <span>Smart Query — let SwarmX explore fresh angles around your niche</span>
           </label>
         </div>
 

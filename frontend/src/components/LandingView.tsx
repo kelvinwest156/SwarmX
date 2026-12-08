@@ -58,7 +58,7 @@ const FAQS = [
   },
   {
     q: "How does it avoid sounding like an AI bot?",
-    a: "Swarm blocks overused AI clichés and learns directly from every edit and skip you make in your Queue.",
+    a: "SwarmX blocks overused AI clichés and learns directly from every edit and skip you make in your Queue.",
   },
   {
     q: "Can I pause or switch agents anytime?",
@@ -77,7 +77,7 @@ export default function LandingView({
       <header className="w-full max-w-6xl mx-auto px-gutter-xl py-gutter-lg flex items-center justify-between gap-gutter-md">
         <div className="flex items-center gap-gutter-sm">
           <span className="font-headline text-headline-md font-bold tracking-tight swarm-logo-gradient">
-            Swarm
+            SwarmX
           </span>
         </div>
 
@@ -140,7 +140,7 @@ export default function LandingView({
             7-day free trial · No X password required
           </span>
           <h1 className="font-headline text-display-lg-mobile md:text-display-lg text-light-on-surface dark:text-dark-on-surface max-w-2xl text-balance">
-            Grow on X without sounding like a bot.
+            Grow on X on autopilot.
           </h1>
           <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant max-w-xl text-pretty">
             Five specialist agents find niche conversations, draft replies and threads in your voice, and wait for your approval—or run on Autopilot.
@@ -210,7 +210,7 @@ export default function LandingView({
               Simple plans for every pace
             </h2>
             <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-              All plans include Autopilot, Topic Radar, and the 5-agent Swarm.
+              All plans include Autopilot, Topic Radar, and the 5-agent SwarmX crew.
             </p>
           </div>
 
@@ -283,7 +283,7 @@ export default function LandingView({
       {/* FOOTER */}
       <footer className="w-full max-w-6xl mx-auto px-gutter-xl py-gutter-xl text-center border-t border-light-outline-variant/60 dark:border-dark-outline-variant/60">
         <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-          Swarm · Calm X growth in your own voice
+          SwarmX · Grow on X on autopilot.
         </p>
       </footer>
     </div>

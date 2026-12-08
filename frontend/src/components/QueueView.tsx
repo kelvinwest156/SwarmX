@@ -315,7 +315,7 @@ export default function QueueView({
                       menu_book
                     </span>
                     <span className="font-label text-label-sm">
-                      {item.tweet_text || "Original Swarm composition"}
+                      {item.tweet_text || "Original SwarmX composition"}
                     </span>
                   </div>
                 )}
@@ -337,7 +337,7 @@ export default function QueueView({
                         </span>
                         <span
                           className="material-symbols-outlined text-[16px] text-brand-violet dark:text-dark-primary"
-                          title="Swarm Verified Agent"
+                          title="SwarmX Verified Agent"
                         >
                           verified
                         </span>
@@ -477,7 +477,7 @@ export default function QueueView({
                     </span>
                   </div>
                   <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1 leading-relaxed">
-                    {activeItem.tweet_text || "Original Swarm composition"}
+                    {activeItem.tweet_text || "Original SwarmX composition"}
                   </p>
                 </div>
               </div>

@@ -298,7 +298,7 @@ export default function OnboardingConnectView({
         throw new Error(data.detail || "Could not open sign-in window.");
       }
       setXFeedback({
-        text: "Private sign-in window opened. Sign into X — Swarm will verify automatically.",
+        text: "Private sign-in window opened. Sign into X — SwarmX will verify automatically.",
         isError: false,
       });
     } catch (err: unknown) {
@@ -532,7 +532,7 @@ export default function OnboardingConnectView({
       <header className="h-16 flex items-stretch shrink-0">
         <div className="w-32 sm:w-44 bg-light-surface-container-lowest dark:bg-dark-surface-container-low px-gutter-lg sm:px-gutter-xl flex items-center gap-gutter-sm shrink-0 rounded-br-xl">
           <span className="font-headline text-headline-md font-bold tracking-tight swarm-logo-gradient">
-            Swarm
+            SwarmX
           </span>
         </div>
         <div className="flex-1 bg-gradient-to-r from-brand-violet to-brand-magenta rounded-bl-xl rounded-br-xl mr-gutter-sm sm:mr-gutter-lg px-gutter-md sm:px-gutter-xl flex items-center justify-between gap-gutter-md">
@@ -773,7 +773,7 @@ export default function OnboardingConnectView({
                   ) : xMethod === "window" ? (
                     <div className="rounded-lg bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant p-gutter-lg flex flex-col gap-gutter-sm">
                       <p className="font-body text-body-sm">
-                        Opens a private browser window. Sign into X and Swarm auto-detects and verifies your session.
+                        Opens a private browser window. Sign into X and SwarmX auto-detects and verifies your session.
                       </p>
                       <div className="flex items-center gap-gutter-sm">
                         <button
@@ -1468,10 +1468,10 @@ export default function OnboardingConnectView({
 
             <div className="flex flex-col gap-gutter-xs">
               <h2 className="font-headline text-headline-lg text-light-on-surface dark:text-dark-on-surface">
-                Welcome to Swarm, {firstName}!
+                Welcome to SwarmX, {firstName}!
               </h2>
               <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant text-pretty">
-                Your Studio is configured and ready. You can adjust any setting anytime in Settings or the Swarm tab.
+                Your SwarmX Studio is configured and ready. You can adjust any setting anytime in Settings or the Swarm tab.
               </p>
             </div>
 

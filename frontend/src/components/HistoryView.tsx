@@ -240,7 +240,7 @@ export default function HistoryView({
                       menu_book
                     </span>
                     <span className="font-label text-label-sm">
-                      {item.tweet_text || "Original Swarm composition"}
+                      {item.tweet_text || "Original SwarmX composition"}
                     </span>
                   </div>
                 )}
@@ -399,7 +399,7 @@ export default function HistoryView({
                     </span>
                   </div>
                   <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant mt-1 leading-relaxed">
-                    {selectedItem.tweet_text || "Original Swarm composition"}
+                    {selectedItem.tweet_text || "Original SwarmX composition"}
                   </p>
                 </div>
               </div>

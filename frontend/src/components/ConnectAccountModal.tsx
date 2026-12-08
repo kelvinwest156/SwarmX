@@ -124,7 +124,7 @@ export default function ConnectAccountModal({
         throw new Error(data.detail || "Failed to open browser.");
       }
       setFeedback({
-        text: "Private sign-in window opened. Sign into X — Swarm will verify and close it automatically.",
+        text: "Private sign-in window opened. Sign into X — SwarmX will verify and close it automatically.",
         isError: false,
       });
     } catch (err: unknown) {
@@ -328,7 +328,7 @@ export default function ConnectAccountModal({
               {activeTab === "browser" && supportsInteractiveBrowser ? (
                 <div className="flex flex-col gap-gutter-sm">
                   <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                    Opens a clean private browser window to sign into X. Swarm detects and encrypts your session automatically.
+                    Opens a clean private browser window to sign into X. SwarmX detects and encrypts your session automatically.
                   </p>
                   <button
                     type="button"

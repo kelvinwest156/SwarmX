@@ -303,7 +303,7 @@ export default function HomePage() {
     setReady(false);
     setOnboardingBypassed(false);
     setForceOnboarding(false);
-    notify("Signed out of Swarm Studio.");
+    notify("Signed out of SwarmX Studio.");
   }, [notify]);
 
   const apiFetch = useCallback(
@@ -823,7 +823,7 @@ export default function HomePage() {
       <div className="min-h-screen bg-light-background dark:bg-dark-background flex items-center justify-center">
         <div className="flex flex-col items-center gap-3 text-light-on-surface-variant dark:text-dark-on-surface-variant">
           <div className="w-6 h-6 border-2 border-brand-violet border-t-transparent rounded-full animate-spin" />
-          <span className="font-label text-label-md">Loading Swarm...</span>
+          <span className="font-label text-label-md">Loading SwarmX...</span>
         </div>
       </div>
     );
@@ -905,7 +905,7 @@ export default function HomePage() {
             onClick={() => setTab("dashboard")}
             className="font-headline text-headline-md font-bold tracking-tight swarm-logo-gradient"
           >
-            Swarm
+            SwarmX
           </button>
         </div>
 

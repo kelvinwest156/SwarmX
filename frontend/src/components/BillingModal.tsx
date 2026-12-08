@@ -103,7 +103,7 @@ export default function BillingModal({
       >
         <header className="flex items-center justify-between px-gutter-xl py-gutter-lg border-b border-light-outline-variant dark:border-dark-outline-variant">
           <div>
-            <h2 className="font-headline text-title-lg">Swarm Plans &amp; Quota</h2>
+            <h2 className="font-headline text-title-lg">SwarmX Plans &amp; Quota</h2>
             <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
               {billingStatus?.trial_days_remaining != null && currentPlanId === "trial"
                 ? `Free 7-day trial · ${billingStatus.trial_days_remaining} days left`

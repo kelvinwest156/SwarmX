@@ -177,7 +177,7 @@ export default function AuthView({
           if (data.user.name) localStorage.setItem("xvibebot_user_name", data.user.name);
         }
 
-        showToast("Password updated. Welcome back to Swarm.");
+        showToast("Password updated. Welcome back to SwarmX.");
         onAuthenticated?.(
           {
             uid: data.user.uid,
@@ -346,7 +346,7 @@ export default function AuthView({
     mode === "signup"
       ? "Start your 7-day free trial. Setup takes 2 minutes."
       : mode === "signin"
-      ? "Sign in to open your Swarm Studio."
+      ? "Sign in to open your SwarmX Studio."
       : mode === "forgot"
       ? "Enter your email and we'll send you a single-use reset link."
       : "Other signed-in sessions will be signed out after reset.";
@@ -374,7 +374,7 @@ export default function AuthView({
           className="inline-flex items-center gap-gutter-sm group"
         >
           <span className="font-headline text-headline-md font-bold tracking-tight swarm-logo-gradient">
-            Swarm
+            SwarmX
           </span>
           <span className="font-label text-label-md text-light-on-surface-variant dark:text-dark-on-surface-variant group-hover:text-light-on-surface dark:group-hover:text-dark-on-surface transition-colors">
             ← Back to home
@@ -668,7 +668,7 @@ export default function AuthView({
       {/* FOOTER */}
       <footer className="w-full max-w-6xl mx-auto text-center">
         <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-          Swarm · Calm X growth in your own voice
+          SwarmX · Grow on X on autopilot.
         </p>
       </footer>
 

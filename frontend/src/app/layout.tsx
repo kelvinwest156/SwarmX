@@ -1,7 +1,11 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
 
-const siteUrl = process.env.NEXT_PUBLIC_APP_URL || "https://swarm.app";
+const siteUrl =
+  process.env.NEXT_PUBLIC_APP_URL ||
+  (process.env.VERCEL_PROJECT_PRODUCTION_URL
+    ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
+    : "https://swarm-frontend-brown.vercel.app");
 
 export const viewport: Viewport = {
   themeColor: "#7C3AED",
@@ -13,16 +17,17 @@ export const viewport: Viewport = {
 export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
   title: {
-    default: "Swarm — Grow on X in Your Own Voice",
-    template: "%s | Swarm",
+    default: "SwarmX — Grow on X on autopilot.",
+    template: "%s | SwarmX",
   },
   description:
-    "Five specialist AI agents find niche conversations on X, draft replies and threads in your voice, and wait for your approval—or run on Autopilot.",
-  applicationName: "Swarm",
-  authors: [{ name: "Swarm Studio", url: siteUrl }],
+    "Grow on X on autopilot. Five specialist AI agents find niche conversations on X, draft replies and threads in your voice, and wait for your approval—or run on Autopilot.",
+  applicationName: "SwarmX",
+  authors: [{ name: "SwarmX", url: siteUrl }],
   generator: "Next.js 14",
   keywords: [
-    "Swarm",
+    "SwarmX",
+    "Grow on X on autopilot",
     "X growth",
     "Twitter growth tool",
     "AI reply agent",
@@ -33,8 +38,8 @@ export const metadata: Metadata = {
     "encrypted cloud cookie sync",
     "creator studio",
   ],
-  creator: "Swarm",
-  publisher: "Swarm",
+  creator: "SwarmX",
+  publisher: "SwarmX",
   category: "technology",
   alternates: {
     canonical: "/",
@@ -54,27 +59,27 @@ export const metadata: Metadata = {
     type: "website",
     locale: "en_US",
     url: siteUrl,
-    title: "Swarm — Grow on X in Your Own Voice",
+    title: "SwarmX — Grow on X on autopilot.",
     description:
-      "Five specialist agents find niche conversations, draft replies and threads in your voice, and wait for your approval—or run on Autopilot.",
-    siteName: "Swarm",
+      "Grow on X on autopilot. Five specialist agents find niche conversations, draft replies and threads in your voice, and wait for your approval—or run on Autopilot.",
+    siteName: "SwarmX",
     images: [
       {
         url: "/logos/logo_enhanced_chibi_bot.png",
         width: 1024,
         height: 1024,
-        alt: "Swarm X Growth Studio",
+        alt: "SwarmX — Grow on X on autopilot.",
       },
     ],
   },
   twitter: {
     card: "summary_large_image",
-    title: "Swarm — Grow on X in Your Own Voice",
+    title: "SwarmX — Grow on X on autopilot.",
     description:
-      "Five specialist agents find niche conversations, draft replies and threads in your voice, and wait for your approval—or run on Autopilot.",
+      "Grow on X on autopilot. Five specialist agents find niche conversations, draft replies and threads in your voice, and wait for your approval—or run on Autopilot.",
     images: ["/logos/logo_enhanced_chibi_bot.png"],
-    creator: "@swarm_studio",
-    site: "@swarm_studio",
+    creator: "@swarmx",
+    site: "@swarmx",
   },
   robots: {
     index: true,
@@ -95,17 +100,17 @@ const jsonLd = {
     {
       "@type": ["SoftwareApplication", "WebApplication"],
       "@id": `${siteUrl}/#software`,
-      name: "Swarm",
+      name: "SwarmX",
       applicationCategory: "BusinessApplication",
       operatingSystem: "All modern browsers (Chrome, Safari, Firefox, Edge, Brave)",
       url: siteUrl,
       image: `${siteUrl}/logos/logo_enhanced_chibi_bot.png`,
       screenshot: `${siteUrl}/logos/logo_enhanced_chibi_bot.png`,
       description:
-        "Calm X growth in your own voice. Five specialist agents find niche conversations, draft replies and threads in your voice, and wait for your approval—or run on Autopilot.",
+        "Grow on X on autopilot. Five specialist agents find niche conversations, draft replies and threads in your voice, and wait for your approval—or run on Autopilot.",
       softwareVersion: "2.0.0",
       featureList: [
-        "5-agent Swarm (Reply Guy, Commentator, Curator, Scout, Postman)",
+        "5-agent SwarmX team (Reply Guy, Commentator, Curator, Scout, Postman)",
         "Voice Memory calibrated from your edits",
         "Encrypted cookie sync in isolated workspaces",
         "Topic Radar live niche scanning",
@@ -120,7 +125,7 @@ const jsonLd = {
       },
       author: {
         "@type": "Organization",
-        name: "Swarm",
+        name: "SwarmX",
         url: siteUrl,
         logo: `${siteUrl}/logos/logo_enhanced_chibi_bot.png`,
       },
@@ -129,11 +134,11 @@ const jsonLd = {
       "@type": "WebSite",
       "@id": `${siteUrl}/#website`,
       url: siteUrl,
-      name: "Swarm",
-      description: "Grow on X in Your Own Voice",
+      name: "SwarmX",
+      description: "Grow on X on autopilot.",
       publisher: {
         "@type": "Organization",
-        name: "Swarm",
+        name: "SwarmX",
         url: siteUrl,
         logo: `${siteUrl}/logos/logo_enhanced_chibi_bot.png`,
       },

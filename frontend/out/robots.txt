@@ -13,5 +13,5 @@ Allow: /
 User-Agent: PerplexityBot
 Allow: /
 
-Host: https://vibebot.app
-Sitemap: https://vibebot.app/sitemap.xml
+Host: https://swarm-frontend-brown.vercel.app
+Sitemap: https://swarm-frontend-brown.vercel.app/sitemap.xml

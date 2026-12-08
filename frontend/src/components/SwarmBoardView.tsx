@@ -521,7 +521,7 @@ export default function SwarmBoardView({
     return (
       <div className="rounded-xl bg-light-surface-container-lowest dark:bg-dark-surface-container border border-light-outline-variant dark:border-dark-outline-variant p-gutter-xl text-center soft-card">
         <p className="font-body text-body-md text-light-on-surface-variant dark:text-dark-on-surface-variant">
-          Loading Swarm Studio...
+          Loading SwarmX Studio...
         </p>
       </div>
     );
