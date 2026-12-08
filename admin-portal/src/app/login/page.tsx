@@ -83,7 +83,7 @@ export default function AdminLoginPage() {
           <div className="flex items-center gap-2">
             <span className="size-2 rounded-full bg-emerald-600" aria-hidden="true" />
             <h1 className="text-base font-semibold text-ink text-balance">
-              X-VibeBot Control
+              SwarmX Control
             </h1>
           </div>
           <p className="mt-1.5 text-sm text-muted text-pretty">

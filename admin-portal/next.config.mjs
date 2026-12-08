@@ -1,6 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  output: "export",
+  ...(process.env.VERCEL === "1" ? {} : { output: "export" }),
   images: {
     unoptimized: true,
   },

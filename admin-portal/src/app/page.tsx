@@ -350,7 +350,7 @@ export default function SuperAdminPortalPage() {
                 )}
                 aria-hidden="true"
               />
-              <span className="text-sm font-semibold text-ink">X-VibeBot Control</span>
+              <span className="text-sm font-semibold text-ink">SwarmX Control</span>
             </div>
 
             <nav aria-label="Portal sections" className="flex items-center gap-1">
@@ -1198,7 +1198,7 @@ function CreatorsLedgerSection({
           </p>
           <p className="mt-1 text-xs text-muted text-pretty">
             {totalCount === 0
-              ? "Creators appear here as soon as they register on X-VibeBot."
+              ? "Creators appear here as soon as they register on SwarmX."
               : "Adjust your search query or status filter to view all creators."}
           </p>
           {totalCount > 0 && (

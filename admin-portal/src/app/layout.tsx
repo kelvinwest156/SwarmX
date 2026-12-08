@@ -15,7 +15,7 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "X-VibeBot Control",
+  title: "SwarmX Control",
   description: "Standalone Super Admin portal for platform AI spend, creator guardrails, and browser memory.",
   robots: {
     index: false,
