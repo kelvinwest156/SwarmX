@@ -4,13 +4,15 @@ Controls Playwright browser instance, cookie synchronization, session verificati
 """
 
 import os
+import io
 import re
 import json
+import zipfile
 import asyncio
 import logging
 from typing import Optional, List, Dict, Any, Tuple
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from sqlalchemy.orm import Session
 
 from models import ConnectSessionPayload, CookiesImportPayload, AgentConfig
@@ -386,21 +388,21 @@ async def connect_session_endpoint(
         worker._tenant_id = tenant_id
         await _cancel_worker_login_watcher(worker)
 
+        timed_out_verify = False
         try:
             is_logged = await asyncio.wait_for(
                 worker.import_cookies(cookies, verify_live=True),
-                timeout=35.0,
+                timeout=25.0,
             )
         except asyncio.TimeoutError:
-            logger.warning(f"Connect session timed out for tenant '{tenant_id}'; resetting worker.")
+            logger.warning(f"Connect session live verify timed out for tenant '{tenant_id}'; falling back to encrypted save.")
+            timed_out_verify = True
             try:
                 await worker.stop()
             except Exception:
                 pass
-            raise HTTPException(
-                status_code=504,
-                detail="Session verification timed out on the server. Please try again in a few seconds.",
-            )
+            is_logged = await worker.import_cookies(cookies, verify_live=False)
+
         state.tenant_login_states[tenant_id] = is_logged
         if tenant_id == "default":
             state.is_session_logged_in = is_logged
@@ -409,14 +411,21 @@ async def connect_session_endpoint(
             cfg = get_agent_config(db, tenant_id=tenant_id)
             cfg.cookies_json = encrypt_secret(json.dumps(cookies))
             db.commit()
-            state.sync_detected_username(db, tenant_id=tenant_id, worker=worker)
-            handle = worker.logged_in_username or cfg.linked_username or "Connected Account"
+            if not timed_out_verify:
+                state.sync_detected_username(db, tenant_id=tenant_id, worker=worker)
+            handle = worker.logged_in_username or cfg.linked_username or "Connected X Account"
             state.emit_tenant_event(tenant_id, "session_connected", {"linked_username": handle})
+            msg = (
+                f"Session saved for {handle}. Live browser check timed out on the server and will complete on your first scan."
+                if timed_out_verify
+                else f"Connected {handle} to your workspace."
+            )
             return {
                 "success": True,
                 "is_logged_in": True,
+                "verified_mode": "saved_unverified" if timed_out_verify else "live",
                 "linked_username": handle,
-                "message": f"Connected {handle} to your workspace.",
+                "message": msg,
             }
         else:
             return {
@@ -552,3 +561,27 @@ async def stop_worker_endpoint(
     state.emit_tenant_event(tenant_id, "worker_stopped", {"is_active": is_active})
     logger.info(f"Worker stopped for tenant '{tenant_id}'.")
     return {"status": "stopped", "is_active": is_active}
+
+
+@router.get("/api/browser/extension.zip")
+def download_extension_zip():
+    """Packages the SwarmX Connect Chrome extension directory as a downloadable zip."""
+    ext_dir = os.path.join(state.BASE_DIR, "extension")
+    if not os.path.isdir(ext_dir):
+        raise HTTPException(status_code=404, detail="Extension package not found on server.")
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for fname in sorted(os.listdir(ext_dir)):
+            fpath = os.path.join(ext_dir, fname)
+            if os.path.isfile(fpath):
+                zf.write(fpath, arcname=os.path.join("swarmx-connect-extension", fname))
+
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": 'attachment; filename="swarmx-connect-extension.zip"',
+            "Cache-Control": "public, max-age=300",
+        },
+    )

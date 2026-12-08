@@ -2,6 +2,12 @@
 
 import React, { useState, useEffect } from "react";
 import Spinner from "@/components/Spinner";
+import { buildApiUrl } from "@/lib/api";
+import {
+  connectViaSwarmXExtension,
+  isSwarmXExtensionInstalled,
+  subscribeSwarmXExtension,
+} from "@/lib/extensionConnect";
 
 interface ConnectAccountModalProps {
   isOpen: boolean;
@@ -24,24 +30,28 @@ export default function ConnectAccountModal({
   apiFetch,
   notify,
 }: ConnectAccountModalProps) {
-  const [activeTab, setActiveTab] = useState<"browser" | "token">(
-    supportsInteractiveBrowser ? "browser" : "token"
-  );
+  const [activeTab, setActiveTab] = useState<"browser" | "token">("browser");
+  const [extInstalled, setExtInstalled] = useState<boolean>(() => isSwarmXExtensionInstalled());
+  const [extConnecting, setExtConnecting] = useState(false);
   const [windowOpened, setWindowOpened] = useState(false);
   const [authToken, setAuthToken] = useState("");
   const [isVerifying, setIsVerifying] = useState(false);
   const [isConnectingToken, setIsConnectingToken] = useState(false);
   const [isDisconnecting, setIsDisconnecting] = useState(false);
-  const [showGuide, setShowGuide] = useState(!supportsInteractiveBrowser);
+  const [showGuide, setShowGuide] = useState(true);
   const [feedback, setFeedback] = useState<{ text: string; isError: boolean } | null>(null);
 
   useEffect(() => {
+    return subscribeSwarmXExtension(() => setExtInstalled(true));
+  }, []);
+
+  useEffect(() => {
     if (isOpen) {
-      setActiveTab(supportsInteractiveBrowser ? "browser" : "token");
-      setShowGuide(!supportsInteractiveBrowser);
+      setActiveTab("browser");
+      setShowGuide(true);
       setFeedback(null);
     }
-  }, [isOpen, supportsInteractiveBrowser]);
+  }, [isOpen]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -109,6 +119,52 @@ export default function ConnectAccountModal({
     : linkedUsername.startsWith("@")
     ? linkedUsername
     : `@${linkedUsername}`;
+
+  const handleConnectExtension = async () => {
+    if (extConnecting) return;
+    setExtConnecting(true);
+    setFeedback({
+      text: "Opening X sign-in window... Sign into X and it will close automatically.",
+      isError: false,
+    });
+    try {
+      const extRes = await connectViaSwarmXExtension();
+      if (!extRes.ok || !extRes.cookies?.length) {
+        setFeedback({
+          text: extRes.error || "Could not read X session from browser window.",
+          isError: !extRes.cancelled,
+        });
+        return;
+      }
+      setFeedback({
+        text: "X login detected! Verifying & encrypting your session...",
+        isError: false,
+      });
+      const res = await apiFetch("/api/browser/connect-session", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cookies: extRes.cookies }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.is_logged_in) {
+        notify(data.message || `Connected as ${data.linked_username || "your account"}!`);
+        onSessionUpdated();
+        onClose();
+      } else {
+        setFeedback({
+          text: data.message || data.detail || "X rejected or expired this session.",
+          isError: true,
+        });
+      }
+    } catch (err: unknown) {
+      setFeedback({
+        text: err instanceof Error ? err.message : "Failed to connect X session.",
+        isError: true,
+      });
+    } finally {
+      setExtConnecting(false);
+    }
+  };
 
   const handleLaunchBrowser = async () => {
     setFeedback(null);
@@ -302,55 +358,95 @@ export default function ConnectAccountModal({
             </>
           ) : (
             <>
-              {supportsInteractiveBrowser && (
-                <div className="grid grid-cols-2 p-1 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("browser")}
-                    className={`py-1.5 rounded-full font-label text-label-sm transition-all ${
-                      activeTab === "browser"
-                        ? "bg-brand-violet text-light-on-primary"
-                        : "text-light-on-surface-variant dark:text-dark-on-surface-variant"
-                    }`}
-                  >
-                    Sign-in Window
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setActiveTab("token")}
-                    className={`py-1.5 rounded-full font-label text-label-sm transition-all ${
-                      activeTab === "token"
-                        ? "bg-brand-violet text-light-on-primary"
-                        : "text-light-on-surface-variant dark:text-dark-on-surface-variant"
-                    }`}
-                  >
-                    Session Token
-                  </button>
-                </div>
-              )}
+              <div className="grid grid-cols-2 p-1 rounded-full bg-light-surface-container-low dark:bg-dark-surface-container-low border border-light-outline-variant dark:border-dark-outline-variant">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("browser")}
+                  className={`py-1.5 rounded-full font-label text-label-sm transition-all ${
+                    activeTab === "browser"
+                      ? "bg-brand-violet text-light-on-primary"
+                      : "text-light-on-surface-variant dark:text-dark-on-surface-variant"
+                  }`}
+                >
+                  1. Sign-in Window
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("token")}
+                  className={`py-1.5 rounded-full font-label text-label-sm transition-all ${
+                    activeTab === "token"
+                      ? "bg-brand-violet text-light-on-primary"
+                      : "text-light-on-surface-variant dark:text-dark-on-surface-variant"
+                  }`}
+                >
+                  2. Token (Failover)
+                </button>
+              </div>
 
-              {activeTab === "browser" && supportsInteractiveBrowser ? (
-                <div className="flex flex-col gap-gutter-sm">
-                  <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
-                    Opens a clean private browser window to sign into X. SwarmX detects and encrypts your session automatically.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={handleLaunchBrowser}
-                    className="w-full py-2.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md"
-                  >
-                    {windowOpened ? "Open Sign-in Window Again" : "Open X Sign-in Window"}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleVerify}
-                    disabled={isVerifying}
-                    className="w-full py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md inline-flex items-center justify-center gap-1.5 disabled:opacity-70"
-                  >
-                    {isVerifying && <Spinner className="w-3.5 h-3.5" />}
-                    <span>{isVerifying ? "Checking..." : "Verify X Connection"}</span>
-                  </button>
-                </div>
+              {activeTab === "browser" ? (
+                supportsInteractiveBrowser ? (
+                  <div className="flex flex-col gap-gutter-sm">
+                    <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      Opens a clean private browser window to sign into X. SwarmX detects and encrypts your session automatically.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleLaunchBrowser}
+                      className="w-full py-2.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md"
+                    >
+                      {windowOpened ? "Open Sign-in Window Again" : "Open X Sign-in Window"}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleVerify}
+                      disabled={isVerifying}
+                      className="w-full py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md inline-flex items-center justify-center gap-1.5 disabled:opacity-70"
+                    >
+                      {isVerifying && <Spinner className="w-3.5 h-3.5" />}
+                      <span>{isVerifying ? "Checking..." : "Verify X Connection"}</span>
+                    </button>
+                  </div>
+                ) : extInstalled ? (
+                  <div className="flex flex-col gap-gutter-sm">
+                    <div className="flex items-center gap-2 text-success font-label text-label-sm">
+                      <span className="w-2 h-2 rounded-full bg-success" />
+                      <span>SwarmX Connect Extension ready</span>
+                    </div>
+                    <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      Opens a private X sign-in window (or syncs your active X session) and closes it automatically once connected.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={handleConnectExtension}
+                      disabled={extConnecting}
+                      className="w-full py-2.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md inline-flex items-center justify-center gap-1.5 disabled:opacity-75"
+                    >
+                      {extConnecting && <Spinner className="w-3.5 h-3.5" />}
+                      <span>{extConnecting ? "Waiting for X sign-in..." : "Open X Sign-in Window"}</span>
+                    </button>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-gutter-sm">
+                    <p className="font-body text-body-sm text-light-on-surface-variant dark:text-dark-on-surface-variant">
+                      Install the lightweight <strong>SwarmX Connect</strong> extension once for 1-click auto-closing X sign-in, or switch to <strong>2. Token (Failover)</strong>.
+                    </p>
+                    <a
+                      href={buildApiUrl("/api/browser/extension.zip")}
+                      download="swarmx-connect-extension.zip"
+                      className="w-full py-2.5 rounded-full bg-gradient-to-r from-brand-violet to-brand-magenta text-light-on-primary font-label text-label-md inline-flex items-center justify-center gap-1.5"
+                    >
+                      <span className="material-symbols-outlined text-[16px]">download</span>
+                      <span>Download Extension (.zip)</span>
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab("token")}
+                      className="w-full py-2 rounded-full border border-light-outline-variant dark:border-dark-outline-variant font-label text-label-md"
+                    >
+                      Use Failover: Paste Token
+                    </button>
+                  </div>
+                )
               ) : (
                 <form onSubmit={handleConnectToken} className="flex flex-col gap-gutter-sm">
                   <div className="flex items-center justify-between">

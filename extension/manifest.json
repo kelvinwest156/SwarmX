@@ -1,0 +1,32 @@
+{
+  "manifest_version": 3,
+  "name": "SwarmX Connect",
+  "version": "1.0.0",
+  "description": "1-click X session connection for SwarmX — opens a clean X sign-in window and closes automatically once connected.",
+  "permissions": ["cookies"],
+  "host_permissions": [
+    "https://x.com/*",
+    "https://*.x.com/*",
+    "https://twitter.com/*",
+    "https://*.twitter.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://swarm-frontend-brown.vercel.app/*",
+        "https://*.vercel.app/*",
+        "http://localhost:3000/*",
+        "http://127.0.0.1:3000/*"
+      ],
+      "js": ["content.js"],
+      "run_at": "document_start"
+    }
+  ],
+  "action": {
+    "default_title": "SwarmX Connect",
+    "default_popup": "popup.html"
+  }
+}
