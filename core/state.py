@@ -13,6 +13,7 @@ import logging
 import asyncio
 import threading
 import contextvars
+import weakref
 from collections import deque, defaultdict
 from typing import Dict, Optional, Any, Tuple, Set
 from sqlalchemy.orm import Session
@@ -155,6 +156,27 @@ action_dispatch_queue: asyncio.Queue = asyncio.Queue(maxsize=200)
 _sse_subscribers: Dict[str, Set[asyncio.Queue]] = defaultdict(set)
 _sse_lock = threading.Lock()
 
+# Loop-aware global Playwright concurrency semaphore (protects host RAM/CPU across tenants)
+_browser_sems: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore]" = (
+    weakref.WeakKeyDictionary()
+)
+_browser_sem_lock = threading.Lock()
+
+
+def get_browser_semaphore() -> asyncio.Semaphore:
+    """Returns a loop-bound semaphore capping concurrent Playwright navigations across tenants."""
+    loop = asyncio.get_running_loop()
+    with _browser_sem_lock:
+        sem = _browser_sems.get(loop)
+        if sem is None:
+            try:
+                limit = max(1, int(os.getenv("MAX_CONCURRENT_BROWSERS", "3")))
+            except ValueError:
+                limit = 3
+            sem = asyncio.Semaphore(limit)
+            _browser_sems[loop] = sem
+        return sem
+
 
 def subscribe_tenant_events(tenant_id: str) -> asyncio.Queue:
     q: asyncio.Queue = asyncio.Queue(maxsize=50)
@@ -271,6 +293,18 @@ def get_cooldown_remaining(tenant_id: str = "default") -> int:
     if last_ts <= 0 or dur <= 0:
         return 0
     return max(0, int(dur - (time.time() - last_ts)))
+
+
+def get_cooldown_until(tenant_id: str = "default") -> int:
+    """Returns fixed Unix integer timestamp when current cooldown expires (0 if inactive)."""
+    tid = tenant_id or "default"
+    last_ts, dur = tenant_cooldowns.get(tid, (0.0, 0))
+    if last_ts <= 0 or dur <= 0:
+        return 0
+    end_ts = last_ts + dur
+    if end_ts <= time.time():
+        return 0
+    return int(end_ts)
 
 
 def set_new_random_cooldown(min_mins: int, max_mins: int, tenant_id: str = "default"):

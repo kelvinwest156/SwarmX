@@ -1,16 +1,21 @@
 services:
   - type: web
-    name: x-vibebot
+    name: swarm-backend
     runtime: docker
     plan: starter
     autoDeploy: true
+    healthCheckPath: /health
     envVars:
       - key: ENVIRONMENT
         value: production
+      - key: AI_PROVIDER
+        value: deepseek
+      - key: DEEPSEEK_API_KEY
+        sync: false
       - key: GEMINI_API_KEY
         sync: false
       - key: GEMINI_MODEL
-        value: gemini-2.0-flash
+        value: gemini-2.5-flash-lite
       - key: HEADLESS
         value: "true"
       - key: BROWSER_PROFILE_DIR
@@ -19,13 +24,19 @@ services:
         value: sqlite:////data/vibebot.db
       - key: AUTH_SECRET_KEY
         generateValue: true
+      - key: ENCRYPTION_KEY
+        generateValue: true
       - key: SUPER_ADMIN_EMAIL
         sync: false
       - key: SUPER_ADMIN_PASSWORD
         sync: false
       - key: SUPABASE_JWT_SECRET
         sync: false
+      - key: FRONTEND_URL
+        sync: false
       - key: CORS_ORIGINS
+        sync: false
+      - key: CORS_ORIGIN_REGEX
         sync: false
       - key: PROXY_SERVER
         sync: false

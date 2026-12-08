@@ -50,7 +50,7 @@ from ai_engine import (
     should_prefilter_skip,
     async_check_tenant_token_budget,
 )
-from models import AgentConfig, ProcessedTweet
+from models import AgentConfig, ProcessedTweet, AgentWorkerConfig
 from core.web_scout import scout_and_rank_topics, generate_draft_from_web_topic
 from core.security import has_valid_x_auth_cookie
 import core.state as state
@@ -221,16 +221,17 @@ async def async_action_dispatcher_loop():
             worker = state.get_tenant_browser_worker(tenant_id)
 
             try:
-                success = await asyncio.wait_for(
-                    worker.execute_tweet_action(
-                        act_type,
-                        tweet_id,
-                        text_to_post,
-                        tweet_url,
-                        should_like=should_like,
-                    ),
-                    timeout=180.0,
-                )
+                async with state.get_browser_semaphore():
+                    success = await asyncio.wait_for(
+                        worker.execute_tweet_action(
+                            act_type,
+                            tweet_id,
+                            text_to_post,
+                            tweet_url,
+                            should_like=should_like,
+                        ),
+                        timeout=180.0,
+                    )
             except asyncio.TimeoutError:
                 success = False
                 err_msg = f"Browser timed out while executing {act_type}"
@@ -687,6 +688,15 @@ async def background_automation_loop():
                             recent_sample_dicts = [
                                 {"text": r.tweet_text} for r in recent_rows if r.tweet_text
                             ]
+                            swarm_enabled_rows = (
+                                db.query(AgentWorkerConfig.agent_name)
+                                .filter(
+                                    AgentWorkerConfig.tenant_id == curr_tenant_id,
+                                    AgentWorkerConfig.is_enabled == True,
+                                )
+                                .all()
+                            )
+                            swarm_enabled_names = {r[0] for r in swarm_enabled_rows}
 
                             return {
                                 "proceed": True,
@@ -711,6 +721,8 @@ async def background_automation_loop():
                                 "cookies_json_val": cookies_json_val,
                                 "tenant_api_key_val": tenant_api_key_val,
                                 "linked_username": linked_username,
+                                "swarm_commentator_enabled": "commentator" in swarm_enabled_names,
+                                "swarm_postman_enabled": "postman" in swarm_enabled_names,
                             }
                         finally:
                             db.close()
@@ -796,13 +808,21 @@ async def background_automation_loop():
                             )
                             continue
 
+                    # Avoid duplicate automatic scraping when Swarm Commentator is actively managing feed replies
+                    if not is_manual and t_ctx.get("swarm_commentator_enabled"):
+                        logger.debug(
+                            f"Tenant '{curr_tenant_id}': Swarm Commentator is enabled; skipping redundant legacy background scan."
+                        )
+                        continue
+
                     worker = state.get_tenant_browser_worker(curr_tenant_id)
                     _restore_worker_cookies(worker, cookies_json_val, curr_tenant_id)
 
                     try:
-                        tenant_is_logged = await asyncio.wait_for(
-                            worker.check_login_status(), timeout=20.0
-                        )
+                        async with state.get_browser_semaphore():
+                            tenant_is_logged = await asyncio.wait_for(
+                                worker.check_login_status(), timeout=20.0
+                            )
                         state.tenant_login_states[curr_tenant_id] = tenant_is_logged
                         if curr_tenant_id == "default":
                             state.is_session_logged_in = tenant_is_logged
@@ -961,10 +981,11 @@ async def background_automation_loop():
                         f"(learned: {learning_memory.get('total_learned', 0)})..."
                     )
                     try:
-                        tweets = await asyncio.wait_for(
-                            worker.scrape_feed(search_query=effective_query, limit=8),
-                            timeout=60.0,
-                        )
+                        async with state.get_browser_semaphore():
+                            tweets = await asyncio.wait_for(
+                                worker.scrape_feed(search_query=effective_query, limit=8),
+                                timeout=60.0,
+                            )
                     except asyncio.TimeoutError:
                         logger.warning(
                             f"Tenant '{curr_tenant_id}': Feed scrape timed out after 60s."
@@ -1232,7 +1253,7 @@ async def background_automation_loop():
                     # ==========================================================
                     # Autonomous Original Post / Thread (Plan-Capped)
                     # ==========================================================
-                    if new_count >= 2:
+                    if new_count >= 2 and (is_manual or not t_ctx.get("swarm_postman_enabled")):
                         def _get_orig_count():
                             db = SessionLocal()
                             try:
@@ -1374,8 +1395,9 @@ async def swarm_cron_scheduler_loop():
     """
     Lightweight 15-second cron scheduler for the 5 per-tenant Swarm specialist agents.
     Checks due enabled `AgentWorkerConfig` rows, verifies global pause + tenant subscription,
-    and executes each due agent via `services.swarm_agents.run_swarm_agent`.
+    interleaves jobs round-robin across tenants, and runs up to MAX_CONCURRENT_SWARM_JOBS concurrently.
     """
+    from collections import defaultdict, deque
     from database import get_due_swarm_agents, is_tenant_subscription_active
     from services.swarm_agents import run_swarm_agent
 
@@ -1389,31 +1411,52 @@ async def swarm_cron_scheduler_loop():
                     ps = get_platform_settings(db)
                     if ps and getattr(ps, "global_pause_bots", False):
                         return []
-                    due_rows = get_due_swarm_agents(db, limit=20)
-                    jobs = []
+                    due_rows = get_due_swarm_agents(db, limit=40)
+                    grouped: Dict[str, deque] = defaultdict(deque)
+                    cfg_cache: Dict[str, Any] = {}
                     for r in due_rows:
-                        cfg = get_agent_config(db, tenant_id=r.tenant_id)
+                        if r.tenant_id not in cfg_cache:
+                            cfg_cache[r.tenant_id] = get_agent_config(db, tenant_id=r.tenant_id)
+                        cfg = cfg_cache[r.tenant_id]
                         if getattr(cfg, "is_suspended", False):
                             continue
                         sub_ok, _ = is_tenant_subscription_active(cfg)
                         if not sub_ok:
                             continue
-                        jobs.append((r.tenant_id, r.agent_name))
-                    return jobs
+                        grouped[r.tenant_id].append((r.tenant_id, r.agent_name))
+
+                    # Round-robin interleave across tenants so no single tenant starves others
+                    interleaved: List[Tuple[str, str]] = []
+                    tenant_keys = list(grouped.keys())
+                    while any(grouped[k] for k in tenant_keys):
+                        for k in tenant_keys:
+                            if grouped[k]:
+                                interleaved.append(grouped[k].popleft())
+                    return interleaved
                 finally:
                     db.close()
 
             due_jobs = await asyncio.to_thread(_fetch_due_jobs)
-            for tid, agent_name in due_jobs:
-                if state.is_manual_login(tid):
-                    continue
-                tok = state.set_log_tenant_context(tid)
+            if due_jobs:
                 try:
-                    await run_swarm_agent(tenant_id=tid, agent_name=agent_name, manual=False)
-                except Exception as exc:
-                    logger.error(f"Swarm cron job {agent_name} failed for {tid}: {exc}", exc_info=True)
-                finally:
-                    state.reset_log_tenant_context(tok)
+                    max_jobs = max(1, int(os.getenv("MAX_CONCURRENT_SWARM_JOBS", "4")))
+                except ValueError:
+                    max_jobs = 4
+                job_sem = asyncio.Semaphore(max_jobs)
+
+                async def _exec_job(tid: str, agent_name: str):
+                    if state.is_manual_login(tid):
+                        return
+                    async with job_sem:
+                        tok = state.set_log_tenant_context(tid)
+                        try:
+                            await run_swarm_agent(tenant_id=tid, agent_name=agent_name, manual=False)
+                        except Exception as exc:
+                            logger.error(f"Swarm cron job {agent_name} failed for {tid}: {exc}", exc_info=True)
+                        finally:
+                            state.reset_log_tenant_context(tok)
+
+                await asyncio.gather(*(_exec_job(tid, name) for tid, name in due_jobs), return_exceptions=True)
 
             await asyncio.sleep(15)
         except asyncio.CancelledError:

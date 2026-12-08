@@ -39,6 +39,8 @@ interface SwarmBoardViewProps {
   searchQuery?: string;
   onQuickApprove?: (tweetId: string) => Promise<void> | void;
   onGoQueue?: () => void;
+  cachedAgents?: SwarmAgentItem[];
+  onAgentsUpdated?: (agents: SwarmAgentItem[]) => void;
 }
 
 const COMMON_TIMEZONES = [
@@ -95,10 +97,17 @@ function formatNextRun(iso: string | null, enabled: boolean): string {
 
 function matchesAgent(item: TweetItem, agentId: string): boolean {
   const act = (item.action_type || "").toLowerCase();
+  const metrics = (item.tweet_metrics || "").toLowerCase();
+  if (metrics.includes("swarm ·")) {
+    if (agentId === "reply_guy") return metrics.includes("reply guy");
+    if (agentId === "commentator") return metrics.includes("commentator");
+    if (agentId === "curator") return metrics.includes("curator");
+    if (agentId === "postman") return metrics.includes("postman");
+  }
   if (agentId === "reply_guy") return act === "reply";
   if (agentId === "commentator") return act === "comment" || act === "reply";
   if (agentId === "curator") return act === "like" || act === "repost" || act === "quote";
-  if (agentId === "postman") return act === "original" || act === "thread";
+  if (agentId === "postman") return act === "post" || act === "original" || act === "thread";
   return false;
 }
 
@@ -111,8 +120,10 @@ export default function SwarmBoardView({
   searchQuery = "",
   onQuickApprove,
   onGoQueue,
+  cachedAgents,
+  onAgentsUpdated,
 }: SwarmBoardViewProps) {
-  const [agents, setAgents] = useState<SwarmAgentItem[]>([]);
+  const [agents, setAgents] = useState<SwarmAgentItem[]>(cachedAgents || []);
   const [presets, setPresets] = useState<CronPreset[]>([]);
   const [knowledge, setKnowledge] = useState<KnowledgeEntry[]>([]);
   const [selectedId, setSelectedId] = useState<string>("commentator");
@@ -168,6 +179,7 @@ export default function SwarmBoardView({
         const data = await agentsRes.json();
         const list: SwarmAgentItem[] = data.agents || [];
         setAgents(list);
+        onAgentsUpdated?.(list);
         setPresets(data.presets || []);
         const budgets: Record<string, number> = {};
         for (const a of list) {
@@ -176,9 +188,9 @@ export default function SwarmBoardView({
           budgets[a.agent_name] = Number.isFinite(stored) && stored >= 5000 ? stored : fallback;
         }
         setTokenBudgets(budgets);
-        if (list.length > 0 && !list.some((x) => x.agent_name === selectedId)) {
-          setSelectedId(list[0].agent_name);
-        }
+        setSelectedId((prev) =>
+          list.length > 0 && !list.some((x) => x.agent_name === prev) ? list[0].agent_name : prev
+        );
       }
       if (kbRes.ok) {
         const kbData = await kbRes.json();
@@ -189,7 +201,7 @@ export default function SwarmBoardView({
     } finally {
       setLoading(false);
     }
-  }, [apiFetch, notify, selectedId]);
+  }, [apiFetch, notify, onAgentsUpdated]);
 
   useEffect(() => {
     void loadData();

@@ -211,7 +211,14 @@ def _build_status_response(
 
 
 def _compute_sync_etag(cfg: AgentConfig, stats: Dict[str, int], cooldown_rem: int) -> str:
-    """Computes a deterministic ETag for conditional dashboard sync."""
+    """
+    Computes a deterministic ETag for conditional dashboard sync.
+    Uses the fixed cooldown expiration timestamp instead of per-second `cooldown_rem`
+    so 304 Not Modified responses work reliably throughout active cooldowns.
+    """
+    tid = getattr(cfg, "tenant_id", None) or "default"
+    cooldown_flag = "1" if cooldown_rem > 0 else "0"
+    cooldown_until = str(state.get_cooldown_until(tid)) if cooldown_rem > 0 else "0"
     raw = "|".join([
         cfg.updated_at.isoformat() if getattr(cfg, "updated_at", None) else "",
         str(stats["total_processed"]),
@@ -219,7 +226,8 @@ def _compute_sync_etag(cfg: AgentConfig, stats: Dict[str, int], cooldown_rem: in
         str(stats["scheduled"]),
         str(stats["daily_used"]),
         str(stats["hourly_used"]),
-        str(cooldown_rem),
+        cooldown_flag,
+        cooldown_until,
     ])
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
     return f'"{digest}"'

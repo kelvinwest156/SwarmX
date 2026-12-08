@@ -1395,6 +1395,13 @@ def get_pending_approval_count(db: Session, tenant_id: str = "default") -> int:
     return int(count or 0)
 
 
+def is_tenant_subscription_active(config: Any) -> Tuple[bool, str]:
+    """Compatibility wrapper returning (is_allowed, effective_status) from services.plans.is_subscription_valid."""
+    from services.plans import is_subscription_valid
+    ok, status, _ = is_subscription_valid(config)
+    return bool(ok), str(status or "unknown")
+
+
 def get_platform_settings(db: Session) -> PlatformSettings:
     """Retrieves or creates the singleton PlatformSettings row (id=1) safely under concurrency."""
     ps = db.query(PlatformSettings).filter(PlatformSettings.id == 1).first()
@@ -1759,6 +1766,16 @@ def _parse_json_safe(raw: Optional[str], fallback: Any) -> Any:
         return fallback
 
 
+def _swarm_jitter_timedelta(tenant_id: str, agent_name: str) -> timedelta:
+    """
+    Deterministic per-(tenant, agent) spread + small random jitter (0..75s)
+    so cron boundaries like `*/15` or `*/45` never trigger all tenants simultaneously.
+    """
+    digest = hashlib.sha256(f"{tenant_id}:{agent_name}".encode("utf-8")).digest()
+    base_sec = int.from_bytes(digest[:2], "big") % 56
+    return timedelta(seconds=base_sec + random.randint(0, 20))
+
+
 def ensure_default_swarm_agents(db: Session, tenant_id: str) -> List[AgentWorkerConfig]:
     """Idempotently provisions the 5 specialist Swarm agents for a tenant."""
     from core.cron_utils import compute_next_run_utc
@@ -1782,7 +1799,11 @@ def ensure_default_swarm_agents(db: Session, tenant_id: str) -> List[AgentWorker
             timezone="UTC",
             settings_json=json.dumps(meta["default_settings"]),
             status="idle" if enabled else "paused",
-            next_run_at=compute_next_run_utc(cron_expr, "UTC") if enabled else None,
+            next_run_at=(
+                compute_next_run_utc(cron_expr, "UTC") + _swarm_jitter_timedelta(tenant_id, name)
+                if enabled
+                else None
+            ),
             runs_today=0,
             runs_today_date=datetime.utcnow().strftime("%Y-%m-%d"),
         )
@@ -1917,7 +1938,10 @@ def update_swarm_agent(
     if row.is_enabled:
         if row.status == "paused":
             row.status = "idle"
-        row.next_run_at = compute_next_run_utc(row.cron_expr, row.timezone)
+        row.next_run_at = (
+            compute_next_run_utc(row.cron_expr, row.timezone)
+            + _swarm_jitter_timedelta(tenant_id, agent_name)
+        )
     else:
         row.status = "paused"
         row.next_run_at = None
@@ -1988,7 +2012,12 @@ def mark_swarm_agent_state(
         else:
             row.runs_today = 1
             row.runs_today_date = today_str
-        row.next_run_at = compute_next_run_utc(row.cron_expr, row.timezone, base_utc=now) if row.is_enabled else None
+        row.next_run_at = (
+            compute_next_run_utc(row.cron_expr, row.timezone, base_utc=now)
+            + _swarm_jitter_timedelta(tenant_id, agent_name)
+            if row.is_enabled
+            else None
+        )
 
     row.updated_at = now
     db.commit()

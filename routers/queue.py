@@ -218,11 +218,13 @@ async def approve_tweet(
             raise HTTPException(
                 status_code=429,
                 detail=f"Daily anti-detection cap ({daily_cap}) reached!",
+                headers={"X-RateLimit-Type": "quota"},
             )
         if hourly_used >= hourly_cap:
             raise HTTPException(
                 status_code=429,
                 detail=f"Hourly anti-detection velocity cap ({hourly_cap}/hr) reached! Use 'Schedule' to queue safely.",
+                headers={"X-RateLimit-Type": "quota"},
             )
 
         claimed = claim_tweet_for_dispatch(
@@ -376,6 +378,7 @@ async def generate_queue_variants_endpoint(
         raise HTTPException(
             status_code=429,
             detail=f"Daily AI token cap reached ({used_today:,}/{daily_cap:,} tokens). Resets at UTC midnight.",
+            headers={"X-RateLimit-Type": "quota"},
         )
 
     def _load_tweet_and_release():
@@ -418,8 +421,12 @@ async def generate_queue_variants_endpoint(
     )
     if not res.get("success") or not res.get("variants"):
         err_msg = res.get("error") or "Failed to generate angle variants"
-        status_code = 429 if ("quota" in err_msg.lower() or "429" in err_msg) else 500
-        raise HTTPException(status_code=status_code, detail=err_msg)
+        status_code = 429 if ("quota" in err_msg.lower() or "429" in err_msg or "rate" in err_msg.lower()) else 500
+        raise HTTPException(
+            status_code=status_code,
+            detail=err_msg,
+            headers={"X-RateLimit-Type": "ai_provider"} if status_code == 429 else None,
+        )
 
     def _save_variants():
         tweet_row = (
@@ -464,6 +471,7 @@ async def regenerate_tweet_draft(
         raise HTTPException(
             status_code=429,
             detail=f"Daily AI token cap reached ({used_today:,}/{daily_cap:,} tokens). Resets at UTC midnight.",
+            headers={"X-RateLimit-Type": "quota"},
         )
 
     def _load_context_and_release():
@@ -532,7 +540,11 @@ async def regenerate_tweet_draft(
                     if ("quota" in err_msg.lower() or "429" in err_msg or "resource_exhausted" in err_msg.lower())
                     else 500
                 )
-            raise HTTPException(status_code=err_code, detail=err_msg)
+            raise HTTPException(
+                status_code=err_code,
+                detail=err_msg,
+                headers={"X-RateLimit-Type": "ai_provider"} if err_code == 429 else None,
+            )
         new_text = gen["text"]
         new_variants = gen.get("variants_json")
         new_reason = gen.get("topic_summary")
@@ -558,7 +570,11 @@ async def regenerate_tweet_draft(
                 if ("quota" in reason.lower() or "429" in reason or "resource_exhausted" in reason.lower())
                 else 500
             )
-            raise HTTPException(status_code=status_code, detail=reason)
+            raise HTTPException(
+                status_code=status_code,
+                detail=reason,
+                headers={"X-RateLimit-Type": "ai_provider"} if status_code == 429 else None,
+            )
         new_text = ai_result["reply_text"]
         new_variants = ai_result.get("variants_json")
         new_reason = ai_result.get("reasoning")
@@ -619,6 +635,7 @@ async def generate_original_endpoint(
         raise HTTPException(
             status_code=429,
             detail=f"Daily AI token cap reached ({used_today:,}/{daily_cap:,} tokens). Resets at UTC midnight.",
+            headers={"X-RateLimit-Type": "quota"},
         )
 
     def _load_context_and_release():
@@ -628,6 +645,7 @@ async def generate_original_endpoint(
             raise HTTPException(
                 status_code=429,
                 detail=f"Review queue is full ({pending_cnt}/{max_pending} pending). Review or clear drafts first.",
+                headers={"X-RateLimit-Type": "quota"},
             )
 
         daily_orig_cap = int(getattr(cfg, "daily_original_post_cap", 3) or 3)
@@ -636,6 +654,7 @@ async def generate_original_endpoint(
             raise HTTPException(
                 status_code=429,
                 detail=f"Daily original post cap ({daily_orig_cap}) reached for your plan.",
+                headers={"X-RateLimit-Type": "quota"},
             )
 
         topic = (
@@ -691,7 +710,11 @@ async def generate_original_endpoint(
                 if ("quota" in err_msg.lower() or "429" in err_msg or "resource_exhausted" in err_msg.lower())
                 else 500
             )
-        raise HTTPException(status_code=err_code, detail=err_msg)
+        raise HTTPException(
+            status_code=err_code,
+            detail=err_msg,
+            headers={"X-RateLimit-Type": "ai_provider"} if err_code == 429 else None,
+        )
 
     final_mode = gen.get("action_type") or ("thread" if req_mode == "thread" else "post")
     orig_id = f"{final_mode}_{uuid.uuid4().hex[:12]}"

@@ -24,6 +24,10 @@ interface StudioDashboardViewProps {
   onOpenConnect: () => void;
   onDraftFromTopic: (topic: RadarTopic) => Promise<void> | void;
   apiFetch: (url: string, options?: RequestInit) => Promise<Response>;
+  cachedSwarmAgents?: SwarmAgentItem[];
+  onSwarmAgentsLoaded?: (agents: SwarmAgentItem[]) => void;
+  cachedRadarTopics?: RadarTopic[];
+  onRadarTopicsLoaded?: (topics: RadarTopic[]) => void;
 }
 
 const PLAN_QUEUE_MAX: Record<string, number> = {
@@ -83,37 +87,56 @@ export default function StudioDashboardView({
   onOpenConnect,
   onDraftFromTopic,
   apiFetch,
+  cachedSwarmAgents,
+  onSwarmAgentsLoaded,
+  cachedRadarTopics,
+  onRadarTopicsLoaded,
 }: StudioDashboardViewProps) {
-  const [swarmAgents, setSwarmAgents] = useState<SwarmAgentItem[]>([]);
-  const [radarTopics, setRadarTopics] = useState<RadarTopic[]>([]);
+  const [swarmAgents, setSwarmAgents] = useState<SwarmAgentItem[]>(cachedSwarmAgents || []);
+  const [radarTopics, setRadarTopics] = useState<RadarTopic[]>(cachedRadarTopics || []);
   const [draftingRadar, setDraftingRadar] = useState(false);
   const [rangeLabel, setRangeLabel] = useState<"7d" | "30d">("7d");
   const [chartTip, setChartTip] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
-    apiFetch("/api/swarm/agents")
-      .then(async (res) => {
-        if (res.ok && active) {
-          const data = await res.json();
-          setSwarmAgents(Array.isArray(data.agents) ? data.agents : []);
-        }
-      })
-      .catch(() => {});
+    const hasCachedAgents = Boolean(cachedSwarmAgents && cachedSwarmAgents.length > 0);
+    const hasCachedTopics = Boolean(cachedRadarTopics && cachedRadarTopics.length > 0);
 
-    apiFetch("/api/radar/topics")
-      .then(async (res) => {
-        if (res.ok && active) {
-          const data = await res.json();
-          setRadarTopics(Array.isArray(data.topics) ? data.topics : []);
-        }
-      })
-      .catch(() => {});
+    if (hasCachedAgents) {
+      setSwarmAgents(cachedSwarmAgents!);
+    } else {
+      apiFetch("/api/swarm/agents")
+        .then(async (res) => {
+          if (res.ok && active) {
+            const data = await res.json();
+            const list = Array.isArray(data.agents) ? data.agents : [];
+            setSwarmAgents(list);
+            onSwarmAgentsLoaded?.(list);
+          }
+        })
+        .catch(() => {});
+    }
+
+    if (hasCachedTopics) {
+      setRadarTopics(cachedRadarTopics!);
+    } else {
+      apiFetch("/api/radar/topics")
+        .then(async (res) => {
+          if (res.ok && active) {
+            const data = await res.json();
+            const topics = Array.isArray(data.topics) ? data.topics : [];
+            setRadarTopics(topics);
+            onRadarTopicsLoaded?.(topics);
+          }
+        })
+        .catch(() => {});
+    }
 
     return () => {
       active = false;
     };
-  }, [apiFetch]);
+  }, [apiFetch, cachedSwarmAgents, cachedRadarTopics, onSwarmAgentsLoaded, onRadarTopicsLoaded]);
 
   const handleLabel = status?.linked_username
     ? status.linked_username.startsWith("@")

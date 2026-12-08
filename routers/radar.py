@@ -33,6 +33,7 @@ router = APIRouter(prefix="/api/radar", tags=["radar"])
 
 @router.get("/topics")
 async def get_trending_topics(
+    refresh: bool = False,
     tenant_id: str = Depends(get_current_tenant),
     db: Session = Depends(get_db),
 ):
@@ -45,11 +46,16 @@ async def get_trending_topics(
         return niche_val, key_val
 
     niche, custom_key = await asyncio.to_thread(_load_ctx)
+    if refresh:
+        from core.web_scout import invalidate_tenant_topic_cache
+        invalidate_tenant_topic_cache(tenant_id, niche)
+
     topics = await scout_and_rank_topics(
         niche=niche,
         limit=5,
         custom_key=custom_key,
         tenant_id=tenant_id,
+        passive=not refresh,
     )
     return {
         "niche": niche,
@@ -118,6 +124,7 @@ async def draft_from_topic(
         raise HTTPException(
             status_code=429,
             detail=f"Daily AI token cap reached ({used_today:,}/{daily_cap:,} tokens). Resets at UTC midnight.",
+            headers={"X-RateLimit-Type": "quota"},
         )
 
     def _load_ctx_and_check_caps():
@@ -127,6 +134,7 @@ async def draft_from_topic(
             raise HTTPException(
                 status_code=429,
                 detail=f"Review queue is full ({pending_cnt}/{max_pending} pending). Review or clear drafts first.",
+                headers={"X-RateLimit-Type": "quota"},
             )
 
         daily_orig_cap = int(getattr(cfg, "daily_original_post_cap", 3) or 3)
@@ -135,6 +143,7 @@ async def draft_from_topic(
             raise HTTPException(
                 status_code=429,
                 detail=f"Daily original post cap ({daily_orig_cap}) reached for your plan.",
+                headers={"X-RateLimit-Type": "quota"},
             )
 
         ctx = {

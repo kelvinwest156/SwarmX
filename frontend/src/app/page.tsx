@@ -11,11 +11,13 @@ import SettingsView from "@/components/SettingsView";
 import ConnectAccountModal from "@/components/ConnectAccountModal";
 import BillingModal from "@/components/BillingModal";
 import { isSupabaseConfigured, subscribeToAuth, signOutUser } from "@/lib/supabase";
+import { buildApiUrl } from "@/lib/api";
 import type {
   AgentConfig,
   AgentStatus,
   AnalyticsData,
   RadarTopic,
+  SwarmAgentItem,
   TweetItem,
 } from "@/types/studio";
 
@@ -37,6 +39,14 @@ function cleanErrorMessage(raw: string): string {
   }
   if (raw.includes("401") || lower.includes("invalid api key") || raw.includes("AuthenticationError")) {
     return "Invalid AI API key. Please check or replace your key in Settings.";
+  }
+  if (
+    lower.includes("review queue is full") ||
+    lower.includes("anti-detection") ||
+    lower.includes("original post cap") ||
+    lower.includes("daily ai token cap")
+  ) {
+    return raw.replace(/\n/g, " ").trim().slice(0, 220);
   }
   if (raw.includes("429") || lower.includes("rate_limit") || lower.includes("resource_exhausted") || lower.includes("quota")) {
     return "AI rate limit reached. Automatically retrying with backup failover.";
@@ -86,6 +96,8 @@ export default function HomePage() {
   const [analytics, setAnalytics] = useState<AnalyticsData | null>(null);
   const [pending, setPending] = useState<TweetItem[]>([]);
   const [history, setHistory] = useState<TweetItem[]>([]);
+  const [swarmAgents, setSwarmAgents] = useState<SwarmAgentItem[]>([]);
+  const [radarTopics, setRadarTopics] = useState<RadarTopic[]>([]);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [variantSel, setVariantSel] = useState<Record<string, string>>({});
   const [likeOverrides, setLikeOverrides] = useState<Record<string, boolean>>({});
@@ -183,7 +195,7 @@ export default function HomePage() {
     }
 
     if (savedToken) {
-      fetch("/api/auth/me", {
+      fetch(buildApiUrl("/api/auth/me"), {
         headers: { Authorization: `Bearer ${savedToken}` },
       })
         .then((r) => {
@@ -267,7 +279,7 @@ export default function HomePage() {
   const handleSignOut = useCallback(async () => {
     try {
       if (isSupabaseConfigured) await signOutUser();
-      await fetch("/api/auth/signout", { method: "POST" });
+      await fetch(buildApiUrl("/api/auth/signout"), { method: "POST" });
     } catch {}
     if (typeof window !== "undefined") {
       localStorage.removeItem("xvibebot_auth_token");
@@ -296,20 +308,28 @@ export default function HomePage() {
 
   const apiFetch = useCallback(
     async (url: string, options: RequestInit = {}) => {
-      if (Date.now() < rateLimitedUntilRef.current) {
+      const method = (options.method || "GET").toUpperCase();
+      const isReadSync = method === "GET";
+      if (isReadSync && Date.now() < rateLimitedUntilRef.current) {
         return new Response(
-          JSON.stringify({ detail: "Client paused due to edge rate limit cooldown." }),
-          { status: 429, headers: { "Content-Type": "application/json" } }
+          JSON.stringify({ detail: "Client paused briefly due to server rate limit." }),
+          { status: 429, headers: { "Content-Type": "application/json", "X-RateLimit-Type": "transport" } }
         );
       }
       const headers = new Headers(options.headers || {});
       if (authToken) headers.set("Authorization", `Bearer ${authToken}`);
-      const res = await fetch(url, { ...options, headers });
+      const res = await fetch(buildApiUrl(url), { ...options, headers });
       if (res.status === 429) {
-        rateLimitedUntilRef.current = Date.now() + 60000;
-        if (Date.now() - last429NoticeRef.current > 60000) {
-          last429NoticeRef.current = Date.now();
-          notify("Rate limit reached (429). Automatic sync paused for 60s.", true);
+        const rlType = (res.headers.get("X-RateLimit-Type") || "").toLowerCase();
+        // Business plan/queue/action caps and single AI failover warnings must NOT lock out background sync
+        if (rlType !== "quota" && rlType !== "ai_provider") {
+          const retryRaw = Number(res.headers.get("Retry-After") || "30");
+          const waitSecs = Number.isFinite(retryRaw) ? Math.min(60, Math.max(10, retryRaw)) : 30;
+          rateLimitedUntilRef.current = Date.now() + waitSecs * 1000;
+          if (Date.now() - last429NoticeRef.current > 60000) {
+            last429NoticeRef.current = Date.now();
+            notify(`Server busy (429). Automatic background sync paused for ${waitSecs}s.`, true);
+          }
         }
       }
       return res;
@@ -550,8 +570,8 @@ export default function HomePage() {
 
   const scan = async () => {
     setScanning(true);
+    const baselinePending = pending.length;
     try {
-      await saveSettings(true);
       const res = await apiFetch("/api/trigger-scrape", { method: "POST" });
       if (res.ok) {
         const d = await res.json();
@@ -563,16 +583,21 @@ export default function HomePage() {
           let attempts = 0;
           const pollInterval = setInterval(async () => {
             attempts++;
+            let added = false;
             try {
               const pRes = await apiFetch("/api/pending");
-              if (pRes.ok) applyPendingList(await pRes.json());
+              if (pRes.ok) {
+                const list: TweetItem[] = await pRes.json();
+                applyPendingList(list);
+                if (list.length > baselinePending) added = true;
+              }
             } catch {}
-            if (attempts >= 6) {
+            if (added || attempts >= 3) {
               clearInterval(pollInterval);
               setScanning(false);
-              void refresh(false);
+              void refresh(false, true);
             }
-          }, 3500);
+          }, 5000);
         }
       } else {
         notify(await extractApiError(res, "Feed scan failed"), true);
@@ -632,10 +657,11 @@ export default function HomePage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           title: topic.title,
+          source: topic.source || "Web Radar",
           url: topic.url,
-          summary: topic.summary || "",
-          angle: topic.angle || "",
-          mode: "post",
+          hook_summary: topic.hook_summary || topic.summary || "",
+          suggested_query: topic.suggested_query || "",
+          draft_type: "tweet",
         }),
       });
       if (res.ok) {
@@ -1119,6 +1145,10 @@ export default function HomePage() {
               onOpenConnect={() => setConnectModalOpen(true)}
               onDraftFromTopic={draftFromTopic}
               apiFetch={apiFetch}
+              cachedSwarmAgents={swarmAgents}
+              onSwarmAgentsLoaded={setSwarmAgents}
+              cachedRadarTopics={radarTopics}
+              onRadarTopicsLoaded={setRadarTopics}
             />
           )}
 
@@ -1132,6 +1162,8 @@ export default function HomePage() {
               searchQuery={searchQuery}
               onQuickApprove={(id) => approve(id, false)}
               onGoQueue={() => setTab("queue")}
+              cachedAgents={swarmAgents}
+              onAgentsUpdated={setSwarmAgents}
             />
           )}
 

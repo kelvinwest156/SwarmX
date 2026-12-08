@@ -291,14 +291,17 @@ def _normalize_origin(raw_url: str) -> Optional[str]:
 
 def resolve_safe_app_base_url(requested_app_url: Optional[str]) -> str:
     """
-    Resolves a safe reset/redirect origin against configured server origins,
+    Resolves a safe reset/redirect origin against configured frontend & server origins,
     preventing attacker-controlled `app_url` open-redirect/phishing links.
     """
-    server_default = (os.getenv("APP_BASE_URL") or "http://localhost:8000").strip().rstrip("/")
+    frontend_default = (os.getenv("FRONTEND_URL") or "").strip().rstrip("/")
+    backend_default = (os.getenv("APP_BASE_URL") or "http://localhost:8000").strip().rstrip("/")
+    server_default = frontend_default or backend_default
     allowed_origins: Set[str] = set()
 
     for candidate in [
-        server_default,
+        frontend_default,
+        backend_default,
         *(os.getenv("CORS_ORIGINS", "").split(",")),
     ]:
         norm = _normalize_origin(candidate) if candidate else None

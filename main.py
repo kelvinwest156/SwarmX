@@ -175,20 +175,35 @@ _dev_origins = [
     "http://localhost:8000",
     "http://127.0.0.1:8000",
 ]
-_env_cors_origins = [
-    origin.strip().rstrip("/")
-    for origin in os.getenv("CORS_ORIGINS", "").split(",")
-    if origin.strip() and origin.strip() != "*"
-]
-_allowed_origins = list(
-    dict.fromkeys(
-        _env_cors_origins + ([] if is_production_env() else _dev_origins)
+
+
+def build_allowed_cors_origins() -> list[str]:
+    """Builds allowed CORS origins from FRONTEND_URL, CORS_ORIGINS, and dev localhost origins."""
+    frontend_url = (os.getenv("FRONTEND_URL") or "").strip().rstrip("/")
+    env_cors = [
+        origin.strip().rstrip("/")
+        for origin in os.getenv("CORS_ORIGINS", "").split(",")
+        if origin.strip() and origin.strip() != "*"
+    ]
+    candidates = ([frontend_url] if frontend_url else []) + env_cors + (
+        [] if is_production_env() else _dev_origins
     )
-)
+    return list(dict.fromkeys(c for c in candidates if c and c != "*"))
+
+
+def get_cors_origin_regex() -> str | None:
+    """Optional regex for dynamic Vercel preview domains (e.g. ^https://swarm-.*\\.vercel\\.app$)."""
+    val = (os.getenv("CORS_ORIGIN_REGEX") or "").strip()
+    return val or None
+
+
+_allowed_origins = build_allowed_cors_origins()
+_cors_origin_regex = get_cors_origin_regex()
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
+    allow_origin_regex=_cors_origin_regex,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=[
@@ -198,6 +213,13 @@ app.add_middleware(
         "X-Admin-Token",
         "X-Tenant-Id",
         "Accept",
+        "If-None-Match",
+        "Cache-Control",
+    ],
+    expose_headers=[
+        "ETag",
+        "X-RateLimit-Type",
+        "Retry-After",
     ],
 )
 app.add_middleware(SecurityHeadersMiddleware)

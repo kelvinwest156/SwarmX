@@ -7,7 +7,7 @@ import os
 import logging
 from typing import List, Dict, Any
 from fastapi import APIRouter, Depends, Query
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from sqlalchemy.orm import Session
 
 from models import SystemLogEntry
@@ -87,16 +87,29 @@ async def serve_sitemap():
     return HTMLResponse("<urlset></urlset>", media_type="application/xml")
 
 
-@router.get("/", response_class=HTMLResponse)
+@router.get("/")
 async def serve_dashboard():
-    """Serves the Next.js static production export or the fallback static dashboard."""
-    for candidate in [
-        os.path.join(NEXT_OUT_DIR, "index.html"),
-        os.path.join(STATIC_DIR, "index.html"),
-    ]:
-        if os.path.exists(candidate):
-            return FileResponse(candidate)
-    return HTMLResponse("<h1>Static dashboard not found.</h1>", status_code=404)
+    """
+    Serves the Next.js static export in monolithic mode, or returns clean API status JSON
+    when running split-deployed with Vercel (`FRONTEND_URL` set or no static HTML bundled).
+    """
+    frontend_url = (os.getenv("FRONTEND_URL") or "").strip().rstrip("/") or None
+    if not frontend_url:
+        for candidate in [
+            os.path.join(NEXT_OUT_DIR, "index.html"),
+            os.path.join(STATIC_DIR, "index.html"),
+        ]:
+            if os.path.exists(candidate):
+                return FileResponse(candidate)
+    return JSONResponse(
+        {
+            "status": "ok",
+            "service": "Swarm Backend API",
+            "version": "2.0.0",
+            "health": "/health",
+            "frontend_url": frontend_url,
+        }
+    )
 
 
 @router.get("/login", response_class=HTMLResponse)

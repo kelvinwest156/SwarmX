@@ -23,6 +23,10 @@ from services.ai_client import (
     format_ai_error,
     log_deepseek_usage,
     log_gemini_usage,
+    run_governed_ai_call,
+    run_singleflight,
+    is_ai_rate_limit_error,
+    get_healthy_gemini_models,
     _sanitize_ai_tells,
     _clean_json_markdown,
     _scrub,
@@ -140,6 +144,7 @@ async def _generate_original_with_deepseek(
     learning_memory: Optional[Dict[str, Any]] = None,
     include_variants: bool = False,
     tenant_id: str = "default",
+    task_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generates original post or thread with DeepSeek API and logs token usage."""
     client = get_deepseek_client(custom_key=custom_key, tenant_id=tenant_id)
@@ -181,12 +186,18 @@ async def _generate_original_with_deepseek(
         kwargs["temperature"] = 0.82
 
     try:
-        response = await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=20.0)
+        response = await run_governed_ai_call(
+            "deepseek",
+            lambda: client.chat.completions.create(**kwargs),
+            custom_key=custom_key,
+            tenant_id=tenant_id,
+            timeout=22.0,
+        )
         await asyncio.to_thread(
             log_deepseek_usage,
             response,
             tenant_id=tenant_id,
-            task_type="original_post",
+            task_type=task_type or "original_post",
             model_name=chosen_model,
         )
         choices = getattr(response, "choices", None) or []
@@ -203,7 +214,7 @@ async def _generate_original_with_deepseek(
     except Exception as e:
         logger.error(f"Error calling DeepSeek API for original {mode}: {_scrub(e)}")
         clean_err = format_ai_error(e, provider="deepseek")
-        is_quota = "429" in str(e) or "rate_limit" in str(e).lower()
+        is_quota = is_ai_rate_limit_error(e)
         return {
             "success": False,
             "action_type": "post" if mode == "auto" else mode,
@@ -226,6 +237,7 @@ async def _generate_original_with_gemini(
     learning_memory: Optional[Dict[str, Any]] = None,
     include_variants: bool = False,
     tenant_id: str = "default",
+    task_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generates original post or thread with Google Gemini using system/user separation and bounded fallback."""
     client = get_gemini_client(custom_key=custom_key, tenant_id=tenant_id)
@@ -256,24 +268,18 @@ async def _generate_original_with_gemini(
 
     try:
         from google.genai import types
-        cached_gem = get_cached_working_gemini_model(tenant_id)
-
-        fallback_candidates = []
-        if cached_gem and cached_gem != "gemini-3.8-flash":
-            fallback_candidates.append(cached_gem)
-        fallback_candidates.extend([
-            chosen_model,
-            "gemini-2.0-flash",
-            "gemini-1.5-flash",
-            "gemini-2.5-flash",
-        ])
-        models_to_try = list(dict.fromkeys(m for m in fallback_candidates if m))[:3]
+        models_to_try = get_healthy_gemini_models(
+            chosen_model, custom_key=custom_key, tenant_id=tenant_id, limit=2
+        )
 
         response = None
         used_model = chosen_model
         last_err = None
+        abort_gemini_loop = False
 
         for idx, candidate_model in enumerate(models_to_try):
+            if abort_gemini_loop:
+                break
             # Try Google Search grounding at most once on the primary candidate, then pure JSON mode
             search_modes = (True, False) if idx == 0 else (False,)
             for use_search in search_modes:
@@ -293,19 +299,23 @@ async def _generate_original_with_gemini(
                             max_output_tokens=1800,
                         )
 
-                    resp = await asyncio.wait_for(
-                        client.aio.models.generate_content(
-                            model=candidate_model,
+                    resp = await run_governed_ai_call(
+                        "gemini",
+                        lambda m=candidate_model, c=cfg: client.aio.models.generate_content(
+                            model=m,
                             contents=user_prompt,
-                            config=cfg,
+                            config=c,
                         ),
-                        timeout=8.5,
+                        custom_key=custom_key,
+                        tenant_id=tenant_id,
+                        model_name=candidate_model,
+                        timeout=14.0,
                     )
                     await asyncio.to_thread(
                         log_gemini_usage,
                         resp,
                         tenant_id=tenant_id,
-                        task_type="original_post",
+                        task_type=task_type or "original_post",
                         model_name=candidate_model,
                     )
                     if resp and resp.text and "{" in resp.text:
@@ -316,9 +326,17 @@ async def _generate_original_with_gemini(
                 except Exception as e:
                     last_err = e
                     err_str = str(e)
-                    if any(code in err_str for code in ["429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND"]):
+                    if any(tok in err_str for tok in ("401", "403", "API_KEY_INVALID", "PERMISSION_DENIED")):
+                        abort_gemini_loop = True
+                        break
+                    if is_ai_rate_limit_error(e):
                         logger.info(
-                            f"Model {candidate_model} busy/quota ({_scrub(err_str)[:60]}); cascading to next fallback model..."
+                            f"Gemini model {candidate_model} rate-limited; trying alternate healthy Gemini model..."
+                        )
+                        break
+                    if any(code in err_str for code in ("404", "NOT_FOUND")):
+                        logger.info(
+                            f"Model {candidate_model} unavailable ({_scrub(err_str)[:60]}); cascading to next fallback model..."
                         )
                         break
                     if use_search and ("503" not in err_str and "UNAVAILABLE" not in err_str):
@@ -339,7 +357,7 @@ async def _generate_original_with_gemini(
         )
     except Exception as e:
         logger.error(f"Error generating original {mode} with Gemini: {_scrub(e)}")
-        is_quota = "429" in str(e) or "quota" in str(e).lower() or "RESOURCE_EXHAUSTED" in str(e)
+        is_quota = is_ai_rate_limit_error(e)
         clean_err = format_ai_error(e, provider="gemini")
         return {
             "success": False,
@@ -363,6 +381,7 @@ async def generate_original_content(
     learning_memory: Optional[Dict[str, Any]] = None,
     include_variants: bool = False,
     tenant_id: str = "default",
+    task_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Generates an original standalone X post (mode='post'), a multi-post thread (mode='thread'),
@@ -400,6 +419,7 @@ async def generate_original_content(
                 learning_memory=learning_memory,
                 include_variants=include_variants,
                 tenant_id=tenant_id,
+                task_type=task_type,
             )
         else:
             if idx > 0 and not get_gemini_client(custom_key=custom_key, tenant_id=tenant_id):
@@ -415,6 +435,7 @@ async def generate_original_content(
                 learning_memory=learning_memory,
                 include_variants=include_variants,
                 tenant_id=tenant_id,
+                task_type=task_type,
             )
 
         last_res = res
@@ -446,6 +467,7 @@ async def generate_smart_search_query(
     model_name: Optional[str] = None,
     custom_key: Optional[str] = None,
     tenant_id: str = "default",
+    task_type: Optional[str] = None,
 ) -> str:
     """
     Autonomous Trend & Search Query Discovery:
@@ -484,7 +506,11 @@ async def generate_smart_search_query(
         f'- Vary the angle from the literal niche string within "{base_niche}".'
     )
 
-    primary_provider = get_active_provider(custom_key=custom_key, tenant_id=tenant_id)
+    primary_provider, _ = get_best_available_model(
+        task_type="smart_query",
+        custom_key=custom_key,
+        tenant_id=tenant_id,
+    )
     provider_order = [primary_provider, "gemini" if primary_provider == "deepseek" else "deepseek"]
     tried_providers: Set[str] = set()
 
@@ -511,12 +537,18 @@ async def generate_smart_search_query(
                 if not is_reasoner:
                     kwargs["response_format"] = {"type": "json_object"}
                     kwargs["temperature"] = 0.88
-                resp = await asyncio.wait_for(ds_client.chat.completions.create(**kwargs), timeout=8.0)
+                resp = await run_governed_ai_call(
+                    "deepseek",
+                    lambda: ds_client.chat.completions.create(**kwargs),
+                    custom_key=custom_key,
+                    tenant_id=tenant_id,
+                    timeout=10.0,
+                )
                 await asyncio.to_thread(
                     log_deepseek_usage,
                     resp,
                     tenant_id=tenant_id,
-                    task_type="smart_query",
+                    task_type=task_type or "smart_query",
                     model_name=ds_model,
                 )
                 choices = getattr(resp, "choices", None) or []
@@ -539,14 +571,15 @@ async def generate_smart_search_query(
             chosen_model = sanitize_model_for_provider("gemini", model_name)
             try:
                 from google.genai import types
-                candidates = list(
-                    dict.fromkeys([chosen_model, "gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.5-flash"])
-                )[:3]
+                candidates = get_healthy_gemini_models(
+                    chosen_model, custom_key=custom_key, tenant_id=tenant_id, limit=2
+                )
                 for candidate in candidates:
                     try:
-                        resp = await asyncio.wait_for(
-                            client.aio.models.generate_content(
-                                model=candidate,
+                        resp = await run_governed_ai_call(
+                            "gemini",
+                            lambda m=candidate: client.aio.models.generate_content(
+                                model=m,
                                 contents=user_prompt,
                                 config=types.GenerateContentConfig(
                                     system_instruction=sys_prompt,
@@ -555,13 +588,16 @@ async def generate_smart_search_query(
                                     max_output_tokens=150,
                                 ),
                             ),
-                            timeout=6.0,
+                            custom_key=custom_key,
+                            tenant_id=tenant_id,
+                            model_name=candidate,
+                            timeout=8.0,
                         )
                         await asyncio.to_thread(
                             log_gemini_usage,
                             resp,
                             tenant_id=tenant_id,
-                            task_type="smart_query",
+                            task_type=task_type or "smart_query",
                             model_name=candidate,
                         )
                         if resp and resp.text:
@@ -572,7 +608,9 @@ async def generate_smart_search_query(
                             if 2 <= len(q) <= 48:
                                 logger.info(f"Smart Query AI invented search query: '{q}' (from niche '{base_niche}')")
                                 return q
-                    except Exception:
+                    except Exception as ge:
+                        if any(tok in str(ge) for tok in ("401", "403", "API_KEY_INVALID", "PERMISSION_DENIED")):
+                            break
                         continue
             except Exception as e:
                 logger.debug(f"Smart search query fallback to base niche: {_scrub(e)}")
@@ -589,11 +627,12 @@ async def generate_strategy_brief(
     custom_key: Optional[str] = None,
     force_refresh: bool = False,
     tenant_id: str = "default",
+    task_type: Optional[str] = None,
 ) -> Dict[str, str]:
     """
     Generates an executive AI Strategy Brief for the Power BI Analytics tab.
-    Cached per-(tenant_id, niche_key) in an in-place bounded LRU OrderedDict for 10 minutes.
-    Never caches fallback_brief on errors.
+    Cached per-(tenant_id, niche_key) in an in-place bounded LRU OrderedDict for 10 minutes
+    and coalesced with singleflight on concurrent cache misses.
     """
     eff_tenant = (tenant_id or "default").strip() or "default"
     clean_niche = sanitize_untrusted_text(niche or "AI & Tech", max_len=120) or "AI & Tech"
@@ -618,7 +657,7 @@ async def generate_strategy_brief(
     }
 
     def _store_brief(brief_obj: Dict[str, str]) -> Dict[str, str]:
-        _strategy_brief_cache[cache_key] = {"timestamp": now_ts, "data": brief_obj}
+        _strategy_brief_cache[cache_key] = {"timestamp": time.time(), "data": brief_obj}
         _strategy_brief_cache.move_to_end(cache_key)
         while len(_strategy_brief_cache) > _MAX_STRATEGY_BRIEF_CACHE:
             _strategy_brief_cache.popitem(last=False)
@@ -659,71 +698,82 @@ async def generate_strategy_brief(
     )
     user_prompt = f"Analyze this telemetry and return the executive brief JSON:\n{wrapped_telemetry}"
 
-    primary_provider = get_active_provider(custom_key=custom_key, tenant_id=eff_tenant)
-    provider_order = [primary_provider, "gemini" if primary_provider == "deepseek" else "deepseek"]
-    tried_providers: Set[str] = set()
+    async def _fetch_brief() -> Dict[str, str]:
+        primary_provider, _ = get_best_available_model(
+            task_type="strategy_brief",
+            custom_key=custom_key,
+            tenant_id=eff_tenant,
+        )
+        provider_order = [primary_provider, "gemini" if primary_provider == "deepseek" else "deepseek"]
+        tried_providers: Set[str] = set()
 
-    for prov in provider_order:
-        if prov in tried_providers:
-            continue
-        tried_providers.add(prov)
-
-        if prov == "deepseek":
-            ds_client = get_deepseek_client(custom_key=custom_key, tenant_id=eff_tenant)
-            if not ds_client:
+        for prov in provider_order:
+            if prov in tried_providers:
                 continue
-            try:
-                ds_model = sanitize_model_for_provider("deepseek", model_name)
-                is_reasoner = "reasoner" in ds_model.lower()
-                kwargs: Dict[str, Any] = {
-                    "model": ds_model,
-                    "messages": [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": user_prompt},
-                    ],
-                    "max_tokens": 650 if is_reasoner else 300,
-                }
-                if not is_reasoner:
-                    kwargs["response_format"] = {"type": "json_object"}
-                    kwargs["temperature"] = 0.75
-                resp = await asyncio.wait_for(ds_client.chat.completions.create(**kwargs), timeout=8.0)
-                await asyncio.to_thread(
-                    log_deepseek_usage,
-                    resp,
-                    tenant_id=eff_tenant,
-                    task_type="strategy_brief",
-                    model_name=ds_model,
-                )
-                choices = getattr(resp, "choices", None) or []
-                if not choices or not getattr(choices[0], "message", None):
+            tried_providers.add(prov)
+
+            if prov == "deepseek":
+                ds_client = get_deepseek_client(custom_key=custom_key, tenant_id=eff_tenant)
+                if not ds_client:
                     continue
-                raw = choices[0].message.content or ""
-                parsed = json.loads(_clean_json_markdown(raw))
-                brief = _normalize_brief(parsed)
-                if brief:
-                    return _store_brief(brief)
-            except Exception as e:
-                logger.debug(f"DeepSeek strategy brief notice: {_scrub(e)}")
-        else:
-            client = get_gemini_client(custom_key=custom_key, tenant_id=eff_tenant)
-            if not client:
-                continue
-            try:
-                from google.genai import types
-                chosen = sanitize_model_for_provider(
-                    "gemini",
-                    model_name if (model_name and model_name != "auto") else get_cached_working_gemini_model(eff_tenant),
-                )
-                candidates = list(
-                    dict.fromkeys([chosen, "gemini-2.0-flash", "gemini-1.5-flash", "gemini-2.5-flash"])
-                )[:3]
+                try:
+                    ds_model = sanitize_model_for_provider("deepseek", model_name)
+                    is_reasoner = "reasoner" in ds_model.lower()
+                    kwargs: Dict[str, Any] = {
+                        "model": ds_model,
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "max_tokens": 650 if is_reasoner else 300,
+                    }
+                    if not is_reasoner:
+                        kwargs["response_format"] = {"type": "json_object"}
+                        kwargs["temperature"] = 0.75
+                    resp = await run_governed_ai_call(
+                        "deepseek",
+                        lambda: ds_client.chat.completions.create(**kwargs),
+                        custom_key=custom_key,
+                        tenant_id=eff_tenant,
+                        timeout=10.0,
+                    )
+                    await asyncio.to_thread(
+                        log_deepseek_usage,
+                        resp,
+                        tenant_id=eff_tenant,
+                        task_type=task_type or "strategy_brief",
+                        model_name=ds_model,
+                    )
+                    choices = getattr(resp, "choices", None) or []
+                    if not choices or not getattr(choices[0], "message", None):
+                        continue
+                    raw = choices[0].message.content or ""
+                    parsed = json.loads(_clean_json_markdown(raw))
+                    brief = _normalize_brief(parsed)
+                    if brief:
+                        return _store_brief(brief)
+                except Exception as e:
+                    logger.debug(f"DeepSeek strategy brief notice: {_scrub(e)}")
+            else:
+                client = get_gemini_client(custom_key=custom_key, tenant_id=eff_tenant)
+                if not client:
+                    continue
+                try:
+                    from google.genai import types
+                    chosen = sanitize_model_for_provider(
+                        "gemini",
+                        model_name if (model_name and model_name != "auto") else get_cached_working_gemini_model(eff_tenant),
+                    )
+                    candidates = get_healthy_gemini_models(
+                        chosen, custom_key=custom_key, tenant_id=eff_tenant, limit=2
+                    )
 
-                async def _try_candidates() -> Optional[Dict[str, str]]:
                     for cand in candidates:
                         try:
-                            resp = await asyncio.wait_for(
-                                client.aio.models.generate_content(
-                                    model=cand,
+                            resp = await run_governed_ai_call(
+                                "gemini",
+                                lambda m=cand: client.aio.models.generate_content(
+                                    model=m,
                                     contents=user_prompt,
                                     config=types.GenerateContentConfig(
                                         system_instruction=sys_prompt,
@@ -732,28 +782,30 @@ async def generate_strategy_brief(
                                         max_output_tokens=300,
                                     ),
                                 ),
-                                timeout=3.5,
+                                custom_key=custom_key,
+                                tenant_id=eff_tenant,
+                                model_name=cand,
+                                timeout=8.0,
                             )
                             await asyncio.to_thread(
                                 log_gemini_usage,
                                 resp,
                                 tenant_id=eff_tenant,
-                                task_type="strategy_brief",
+                                task_type=task_type or "strategy_brief",
                                 model_name=cand,
                             )
                             if resp and resp.text:
                                 parsed = json.loads(_clean_json_markdown(resp.text))
                                 norm = _normalize_brief(parsed)
                                 if norm:
-                                    return norm
-                        except Exception:
+                                    return _store_brief(norm)
+                        except Exception as ge:
+                            if any(tok in str(ge) for tok in ("401", "403", "API_KEY_INVALID", "PERMISSION_DENIED")):
+                                break
                             continue
-                    return None
+                except Exception as e:
+                    logger.debug(f"Strategy brief fallback notice: {_scrub(e)}")
 
-                brief = await asyncio.wait_for(_try_candidates(), timeout=5.0)
-                if brief:
-                    return _store_brief(brief)
-            except Exception as e:
-                logger.debug(f"Strategy brief fallback notice: {_scrub(e)}")
+        return fallback_brief
 
-    return fallback_brief
+    return await run_singleflight(f"brief:{eff_tenant}:{clean_niche.lower()}", _fetch_brief)

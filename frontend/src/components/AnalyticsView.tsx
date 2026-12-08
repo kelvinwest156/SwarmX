@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect, useCallback } from "react";
+import { buildApiUrl } from "@/lib/api";
 import { motion, AnimatePresence } from "framer-motion";
 import {
   TrendingUp,
@@ -190,7 +191,7 @@ export default function AnalyticsView({
   const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
 
   const doFetch = useCallback(
-    (url: string, opts?: RequestInit) => (apiFetch ? apiFetch(url, opts) : fetch(url, opts)),
+    (url: string, opts?: RequestInit) => (apiFetch ? apiFetch(url, opts) : fetch(buildApiUrl(url), opts)),
     [apiFetch]
   );
 

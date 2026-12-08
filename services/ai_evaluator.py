@@ -8,7 +8,7 @@ and Gemini fallback.
 import json
 import asyncio
 import logging
-from typing import Optional, Dict, Any, List, Set
+from typing import Optional, Dict, Any, List, Set, Tuple
 
 from services.ai_client import (
     get_best_available_model,
@@ -20,6 +20,9 @@ from services.ai_client import (
     format_ai_error,
     log_deepseek_usage,
     log_gemini_usage,
+    run_governed_ai_call,
+    is_ai_rate_limit_error,
+    get_healthy_gemini_models,
     _fetch_image_bytes,
     _sanitize_ai_tells,
     _clean_json_markdown,
@@ -140,6 +143,7 @@ async def _evaluate_with_gemini(
     learning_memory: Optional[Dict[str, Any]] = None,
     include_variants: bool = False,
     tenant_id: str = "default",
+    task_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generates evaluation, optional reply angles, like decision, and urgency score using Google Gemini + Vision."""
     client = get_gemini_client(custom_key=custom_key, tenant_id=tenant_id)
@@ -192,42 +196,39 @@ async def _evaluate_with_gemini(
             max_output_tokens=1000 if include_variants else 350,
         )
 
-        cached_gem = get_cached_working_gemini_model(tenant_id)
-        fallback_candidates = []
-        if cached_gem and cached_gem != "gemini-3.8-flash":
-            fallback_candidates.append(cached_gem)
-        fallback_candidates.extend([
-            clean_model,
-            "gemini-2.0-flash",
-            "gemini-1.5-flash",
-            "gemini-2.5-flash",
-        ])
-        models_to_try = list(dict.fromkeys(m for m in fallback_candidates if m))[:3]
+        models_to_try = get_healthy_gemini_models(
+            clean_model, custom_key=custom_key, tenant_id=tenant_id, limit=2
+        )
 
         response = None
         last_err = None
         for candidate_model in models_to_try:
             try:
-                response = await asyncio.wait_for(
-                    client.aio.models.generate_content(
-                        model=candidate_model,
+                response = await run_governed_ai_call(
+                    "gemini",
+                    lambda m=candidate_model: client.aio.models.generate_content(
+                        model=m,
                         contents=contents_payload,
                         config=config,
                     ),
-                    timeout=9.0,
+                    custom_key=custom_key,
+                    tenant_id=tenant_id,
+                    model_name=candidate_model,
+                    timeout=12.0,
                 )
                 clean_model = candidate_model
                 set_cached_working_gemini_model(tenant_id, candidate_model)
                 break
-            except asyncio.TimeoutError as te:
-                last_err = te
-                logger.info(f"Model {candidate_model} timed out (>9s); failing over to next model...")
-                continue
             except Exception as try_err:
                 last_err = try_err
                 err_str = str(try_err)
-                if any(code in err_str for code in ["404", "NOT_FOUND", "503", "UNAVAILABLE", "429", "RESOURCE_EXHAUSTED"]):
-                    logger.info(f"Model {candidate_model} busy ({_scrub(err_str)[:65]}); failing over to next model...")
+                if any(tok in err_str for tok in ("401", "403", "API_KEY_INVALID", "PERMISSION_DENIED")):
+                    break
+                if is_ai_rate_limit_error(try_err):
+                    logger.info(f"Gemini model {candidate_model} rate-limited; trying alternate healthy Gemini model...")
+                    continue
+                if any(code in err_str for code in ("404", "NOT_FOUND", "503", "UNAVAILABLE")) or isinstance(try_err, asyncio.TimeoutError):
+                    logger.info(f"Model {candidate_model} unavailable ({_scrub(err_str)[:65]}); trying next model...")
                     continue
                 raise try_err
 
@@ -238,7 +239,7 @@ async def _evaluate_with_gemini(
             log_gemini_usage,
             response,
             tenant_id=tenant_id,
-            task_type="evaluate_single",
+            task_type=task_type or "evaluate_single",
             model_name=clean_model,
         )
         raw_output = response.text or "" if response else ""
@@ -274,6 +275,7 @@ async def _evaluate_with_deepseek(
     learning_memory: Optional[Dict[str, Any]] = None,
     include_variants: bool = False,
     tenant_id: str = "default",
+    task_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Single-tweet evaluation with DeepSeek API, prefix-cached prompt, and token telemetry."""
     client = get_deepseek_client(custom_key=custom_key, tenant_id=tenant_id)
@@ -318,12 +320,18 @@ async def _evaluate_with_deepseek(
             kwargs["response_format"] = {"type": "json_object"}
             kwargs["temperature"] = temperature
 
-        response = await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=15.0)
+        response = await run_governed_ai_call(
+            "deepseek",
+            lambda: client.chat.completions.create(**kwargs),
+            custom_key=custom_key,
+            tenant_id=tenant_id,
+            timeout=18.0,
+        )
         await asyncio.to_thread(
             log_deepseek_usage,
             response,
             tenant_id=tenant_id,
-            task_type="evaluate_single",
+            task_type=task_type or "evaluate_single",
             model_name=chosen_model,
         )
         choices = getattr(response, "choices", None) or []
@@ -362,6 +370,7 @@ async def evaluate_tweet(
     include_variants: bool = False,
     tenant_id: str = "default",
     tried_providers: Optional[Set[str]] = None,
+    task_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Evaluates a single scraped tweet using the best available AI provider with one-way failover
@@ -403,6 +412,7 @@ async def evaluate_tweet(
                 learning_memory=learning_memory,
                 include_variants=include_variants,
                 tenant_id=tenant_id,
+                task_type=task_type,
             )
         else:
             if idx > 0 and not get_deepseek_client(custom_key=custom_key, tenant_id=tenant_id):
@@ -421,6 +431,7 @@ async def evaluate_tweet(
                 learning_memory=learning_memory,
                 include_variants=include_variants,
                 tenant_id=tenant_id,
+                task_type=task_type,
             )
 
         last_res = res
@@ -447,6 +458,193 @@ async def evaluate_tweet(
     }
 
 
+def _extract_batch_matches(
+    raw_output: str,
+    chunk_ids: Set[str],
+    include_variants: bool,
+) -> Tuple[Dict[str, Dict[str, Any]], int]:
+    """Parses JSON batch response from DeepSeek or Gemini and matches IDs back to tweets."""
+    cleaned = _clean_json_markdown(raw_output)
+    parsed = json.loads(cleaned)
+
+    if isinstance(parsed, dict):
+        items_list = parsed.get("results") or parsed.get("items") or parsed.get("evaluations")
+    elif isinstance(parsed, list):
+        items_list = parsed
+    else:
+        items_list = None
+
+    matched: Dict[str, Dict[str, Any]] = {}
+    if isinstance(items_list, list):
+        for entry in items_list:
+            if not isinstance(entry, dict):
+                continue
+            eid = str(entry.get("id") or entry.get("tweet_id") or "").strip()
+            if eid and eid in chunk_ids:
+                matched[eid] = _normalize_eval_dict(
+                    entry,
+                    raw_output=raw_output,
+                    include_variants=include_variants,
+                )
+    return matched, len(matched)
+
+
+async def _run_deepseek_batch_chunk(
+    chunk: List[Dict[str, Any]],
+    chunk_ids: Set[str],
+    sys_prompt: str,
+    usr_prompt: str,
+    model_name: Optional[str],
+    custom_key: Optional[str],
+    temperature: float,
+    include_variants: bool,
+    tenant_id: str,
+    task_type: Optional[str],
+) -> Tuple[Dict[str, Dict[str, Any]], bool]:
+    """Executes one batch evaluation chunk on DeepSeek."""
+    client = get_deepseek_client(custom_key=custom_key, tenant_id=tenant_id)
+    if not client:
+        return {}, False
+
+    chosen_model = sanitize_model_for_provider("deepseek", None if model_name == "auto" else model_name)
+    is_reasoner = "reasoner" in chosen_model.lower()
+    max_tok = (len(chunk) * 320 + 200) if include_variants else (len(chunk) * 140 + 150)
+    if is_reasoner:
+        max_tok = max(800, max_tok)
+
+    kwargs: Dict[str, Any] = {
+        "model": chosen_model,
+        "messages": [
+            {"role": "system", "content": sys_prompt},
+            {"role": "user", "content": usr_prompt},
+        ],
+        "max_tokens": min(4000, max(800 if is_reasoner else 400, max_tok)),
+    }
+    if not is_reasoner:
+        kwargs["response_format"] = {"type": "json_object"}
+        kwargs["temperature"] = temperature
+
+    response = await run_governed_ai_call(
+        "deepseek",
+        lambda: client.chat.completions.create(**kwargs),
+        custom_key=custom_key,
+        tenant_id=tenant_id,
+        timeout=25.0,
+    )
+    await asyncio.to_thread(
+        log_deepseek_usage,
+        response,
+        tenant_id=tenant_id,
+        task_type=task_type or "evaluate_batch",
+        model_name=chosen_model,
+    )
+    choices = getattr(response, "choices", None) or []
+    if not choices or not getattr(choices[0], "message", None):
+        raise RuntimeError("DeepSeek returned empty choices for batch evaluation")
+
+    raw_output = choices[0].message.content or ""
+    matched, matched_count = _extract_batch_matches(raw_output, chunk_ids, include_variants)
+    if matched_count > 0:
+        logger.info(
+            f"DeepSeek ({chosen_model}) batch-evaluated {len(chunk)} tweets in 1 API call "
+            f"(matched {matched_count}/{len(chunk)})."
+        )
+        return matched, True
+    logger.warning(f"DeepSeek ({chosen_model}) batch response matched 0/{len(chunk)} tweet IDs.")
+    return {}, False
+
+
+async def _run_gemini_batch_chunk(
+    chunk: List[Dict[str, Any]],
+    chunk_ids: Set[str],
+    sys_prompt: str,
+    usr_prompt: str,
+    model_name: Optional[str],
+    custom_key: Optional[str],
+    temperature: float,
+    include_variants: bool,
+    tenant_id: str,
+    task_type: Optional[str],
+) -> Tuple[Dict[str, Dict[str, Any]], bool]:
+    """Executes one batch evaluation chunk on Google Gemini in a single governed JSON call."""
+    client = get_gemini_client(custom_key=custom_key, tenant_id=tenant_id)
+    if not client:
+        return {}, False
+
+    from google.genai import types
+    chosen_model = sanitize_model_for_provider(
+        "gemini",
+        model_name if (model_name and model_name != "auto") else get_cached_working_gemini_model(tenant_id),
+    )
+    max_tok = min(4096, (len(chunk) * 320 + 250) if include_variants else (len(chunk) * 160 + 200))
+    cfg = types.GenerateContentConfig(
+        system_instruction=sys_prompt,
+        response_mime_type="application/json",
+        temperature=temperature,
+        max_output_tokens=max_tok,
+    )
+
+    fallback_candidates = get_healthy_gemini_models(
+        chosen_model, custom_key=custom_key, tenant_id=tenant_id, limit=2
+    )
+
+    response = None
+    used_model = chosen_model
+    last_err: Optional[BaseException] = None
+    for candidate_model in fallback_candidates:
+        try:
+            response = await run_governed_ai_call(
+                "gemini",
+                lambda m=candidate_model: client.aio.models.generate_content(
+                    model=m,
+                    contents=usr_prompt,
+                    config=cfg,
+                ),
+                custom_key=custom_key,
+                tenant_id=tenant_id,
+                model_name=candidate_model,
+                timeout=22.0,
+            )
+            used_model = candidate_model
+            set_cached_working_gemini_model(tenant_id, candidate_model)
+            break
+        except Exception as try_err:
+            last_err = try_err
+            err_str = str(try_err)
+            if any(tok in err_str for tok in ("401", "403", "API_KEY_INVALID", "PERMISSION_DENIED")):
+                break
+            if is_ai_rate_limit_error(try_err):
+                logger.info(f"Gemini batch model {candidate_model} rate-limited; trying alternate healthy Gemini model...")
+                continue
+            if any(code in err_str for code in ("404", "NOT_FOUND", "503", "UNAVAILABLE")) or isinstance(try_err, asyncio.TimeoutError):
+                logger.info(f"Gemini batch model {candidate_model} unavailable; trying next model...")
+                continue
+            raise try_err
+
+    if response is None:
+        if last_err is not None:
+            raise last_err
+        return {}, False
+
+    await asyncio.to_thread(
+        log_gemini_usage,
+        response,
+        tenant_id=tenant_id,
+        task_type=task_type or "evaluate_batch",
+        model_name=used_model,
+    )
+    raw_output = response.text or ""
+    matched, matched_count = _extract_batch_matches(raw_output, chunk_ids, include_variants)
+    if matched_count > 0:
+        logger.info(
+            f"Gemini ({used_model}) batch-evaluated {len(chunk)} tweets in 1 API call "
+            f"(matched {matched_count}/{len(chunk)})."
+        )
+        return matched, True
+    logger.warning(f"Gemini ({used_model}) batch response matched 0/{len(chunk)} tweet IDs.")
+    return {}, False
+
+
 async def evaluate_tweets_batch(
     tweets: List[Dict[str, Any]],
     model_name: Optional[str] = None,
@@ -457,53 +655,22 @@ async def evaluate_tweets_batch(
     learning_memory: Optional[Dict[str, Any]] = None,
     include_variants: bool = False,
     tenant_id: str = "default",
+    task_type: Optional[str] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """
-    Evaluates a batch of candidate tweets (up to 8 per request) in ONE single DeepSeek API call.
-    Maps results back by tweet_id; requires at least 1 matched ID before marking batch_parsed_ok,
-    and falls back ONLY for unmatched IDs.
+    Evaluates a batch of candidate tweets (up to 8 per request) in ONE single API call
+    across both Gemini and DeepSeek, with batch-level provider failover before any single-tweet fallback.
     """
     if not tweets:
         return {}
 
     results_by_id: Dict[str, Dict[str, Any]] = {}
-    provider, _ = get_best_available_model(
+    primary_provider, _ = get_best_available_model(
         task_type="evaluate",
         custom_key=custom_key,
         tenant_id=tenant_id,
     )
-    client = (
-        get_deepseek_client(custom_key=custom_key, tenant_id=tenant_id)
-        if provider == "deepseek"
-        else None
-    )
-
-    if not client:
-        for t in tweets:
-            tid = str(t.get("tweet_id") or t.get("id") or "").strip()
-            if not tid:
-                continue
-            res = await evaluate_tweet(
-                tweet_text=str(t.get("text") or t.get("tweet_text") or ""),
-                tweet_author=t.get("author") or t.get("tweet_author"),
-                model_name=model_name,
-                custom_key=custom_key,
-                search_query=search_query,
-                persona_prompt=persona_prompt,
-                extra_context=t.get("extra_context"),
-                temperature=temperature,
-                media_url=t.get("media_url"),
-                learning_memory=learning_memory,
-                include_variants=include_variants,
-                tenant_id=tenant_id,
-            )
-            results_by_id[tid] = res
-            if res.get("raw_response") == "NO_API_KEY":
-                break
-        return results_by_id
-
-    chosen_model = sanitize_model_for_provider("deepseek", None if model_name == "auto" else model_name)
-    is_reasoner = "reasoner" in chosen_model.lower()
+    provider_order = [primary_provider, "gemini" if primary_provider == "deepseek" else "deepseek"]
 
     chunk_size = 8
     for start_idx in range(0, len(tweets), chunk_size):
@@ -522,78 +689,53 @@ async def evaluate_tweets_batch(
             if str(t.get("tweet_id") or t.get("id") or "").strip()
         }
         batch_parsed_ok = False
-        batch_tried_providers: Optional[Set[str]] = None
+        batch_tried_providers: Set[str] = set()
 
-        try:
-            max_tok = (len(chunk) * 320 + 200) if include_variants else (len(chunk) * 140 + 150)
-            if is_reasoner:
-                max_tok = max(800, max_tok)
-            kwargs: Dict[str, Any] = {
-                "model": chosen_model,
-                "messages": [
-                    {"role": "system", "content": sys_prompt},
-                    {"role": "user", "content": usr_prompt},
-                ],
-                "max_tokens": min(4000, max(800 if is_reasoner else 400, max_tok)),
-            }
-            if not is_reasoner:
-                kwargs["response_format"] = {"type": "json_object"}
-                kwargs["temperature"] = temperature
+        for prov in provider_order:
+            if prov == "deepseek" and not get_deepseek_client(custom_key=custom_key, tenant_id=tenant_id):
+                continue
+            if prov == "gemini" and not get_gemini_client(custom_key=custom_key, tenant_id=tenant_id):
+                continue
 
-            response = await asyncio.wait_for(client.chat.completions.create(**kwargs), timeout=25.0)
-            await asyncio.to_thread(
-                log_deepseek_usage,
-                response,
-                tenant_id=tenant_id,
-                task_type="evaluate_batch",
-                model_name=chosen_model,
-            )
-            choices = getattr(response, "choices", None) or []
-            if not choices or not getattr(choices[0], "message", None):
-                raise RuntimeError("DeepSeek returned empty choices for batch evaluation")
+            batch_tried_providers.add(prov)
+            try:
+                if prov == "deepseek":
+                    matched, ok = await _run_deepseek_batch_chunk(
+                        chunk=chunk,
+                        chunk_ids=chunk_ids,
+                        sys_prompt=sys_prompt,
+                        usr_prompt=usr_prompt,
+                        model_name=model_name,
+                        custom_key=custom_key,
+                        temperature=temperature,
+                        include_variants=include_variants,
+                        tenant_id=tenant_id,
+                        task_type=task_type,
+                    )
+                else:
+                    matched, ok = await _run_gemini_batch_chunk(
+                        chunk=chunk,
+                        chunk_ids=chunk_ids,
+                        sys_prompt=sys_prompt,
+                        usr_prompt=usr_prompt,
+                        model_name=model_name,
+                        custom_key=custom_key,
+                        temperature=temperature,
+                        include_variants=include_variants,
+                        tenant_id=tenant_id,
+                        task_type=task_type,
+                    )
 
-            raw_output = choices[0].message.content or ""
-            cleaned = _clean_json_markdown(raw_output)
-            parsed = json.loads(cleaned)
-
-            if isinstance(parsed, dict):
-                items_list = parsed.get("results")
-            elif isinstance(parsed, list):
-                items_list = parsed
-            else:
-                items_list = None
-
-            matched_count = 0
-            if isinstance(items_list, list):
-                for entry in items_list:
-                    if not isinstance(entry, dict):
-                        continue
-                    eid = str(entry.get("id") or entry.get("tweet_id") or "").strip()
-                    if eid and eid in chunk_ids:
-                        results_by_id[eid] = _normalize_eval_dict(
-                            entry,
-                            raw_output=raw_output,
-                            include_variants=include_variants,
-                        )
-                        matched_count += 1
-
-            if matched_count > 0:
-                batch_parsed_ok = True
-                logger.info(
-                    f"DeepSeek ({chosen_model}) batch-evaluated {len(chunk)} tweets in 1 API call "
-                    f"(matched {matched_count}/{len(chunk)})."
-                )
-            else:
+                if ok and matched:
+                    results_by_id.update(matched)
+                    batch_parsed_ok = True
+                    break
+            except Exception as e:
                 logger.warning(
-                    f"DeepSeek ({chosen_model}) batch response matched 0/{len(chunk)} tweet IDs; falling back."
+                    f"Batch evaluation error on {prov} ({model_name or 'auto'}): {_scrub(e)}"
                 )
-        except Exception as e:
-            err_lower = str(e).lower()
-            if any(k in err_lower for k in ("401", "authentication", "balance", "insufficient", "429", "rate_limit")):
-                batch_tried_providers = {"deepseek"}
-            logger.warning(f"Batch evaluation error ({chosen_model}); falling back to per-tweet evaluation: {_scrub(e)}")
 
-        # Fallback ONLY for any tweets in this chunk not matched in the batch response
+        # Fallback ONLY for tweets in this chunk not matched by batch calls
         if not batch_parsed_ok or any(tid not in results_by_id for tid in chunk_ids):
             for t in chunk:
                 tid = str(t.get("tweet_id") or t.get("id") or "").strip()
@@ -612,7 +754,8 @@ async def evaluate_tweets_batch(
                     learning_memory=learning_memory,
                     include_variants=include_variants,
                     tenant_id=tenant_id,
-                    tried_providers=batch_tried_providers,
+                    tried_providers=batch_tried_providers if not batch_parsed_ok else None,
+                    task_type=task_type,
                 )
                 results_by_id[tid] = res
                 if res.get("raw_response") == "NO_API_KEY":
@@ -629,6 +772,7 @@ async def generate_reply_variants(
     model_name: Optional[str] = None,
     custom_key: Optional[str] = None,
     tenant_id: str = "default",
+    task_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     On-demand generation of 3 distinct reply angle variants for a single queued draft.
@@ -691,12 +835,18 @@ async def generate_reply_variants(
                     kwargs["response_format"] = {"type": "json_object"}
                     kwargs["temperature"] = 0.85
 
-                resp = await asyncio.wait_for(ds_client.chat.completions.create(**kwargs), timeout=15.0)
+                resp = await run_governed_ai_call(
+                    "deepseek",
+                    lambda: ds_client.chat.completions.create(**kwargs),
+                    custom_key=custom_key,
+                    tenant_id=tenant_id,
+                    timeout=18.0,
+                )
                 await asyncio.to_thread(
                     log_deepseek_usage,
                     resp,
                     tenant_id=tenant_id,
-                    task_type="variants",
+                    task_type=task_type or "variants",
                     model_name=chosen_model,
                 )
                 choices = getattr(resp, "choices", None) or []
@@ -720,41 +870,53 @@ async def generate_reply_variants(
             if not gem_client:
                 continue
             had_any_client = True
-            gem_model = sanitize_model_for_provider("gemini", None if model_name == "auto" else model_name)
-            try:
-                from google.genai import types
-                resp = await asyncio.wait_for(
-                    gem_client.aio.models.generate_content(
-                        model=gem_model,
-                        contents=usr_prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction=sys_prompt,
-                            response_mime_type="application/json",
-                            temperature=0.85,
-                            max_output_tokens=500,
+            gem_models = get_healthy_gemini_models(
+                None if model_name == "auto" else model_name,
+                custom_key=custom_key,
+                tenant_id=tenant_id,
+                limit=2,
+            )
+            for gem_model in gem_models:
+                try:
+                    from google.genai import types
+                    resp = await run_governed_ai_call(
+                        "gemini",
+                        lambda m=gem_model: gem_client.aio.models.generate_content(
+                            model=m,
+                            contents=usr_prompt,
+                            config=types.GenerateContentConfig(
+                                system_instruction=sys_prompt,
+                                response_mime_type="application/json",
+                                temperature=0.85,
+                                max_output_tokens=500,
+                            ),
                         ),
-                    ),
-                    timeout=10.0,
-                )
-                await asyncio.to_thread(
-                    log_gemini_usage,
-                    resp,
-                    tenant_id=tenant_id,
-                    task_type="variants",
-                    model_name=gem_model,
-                )
-                if resp and resp.text:
-                    variants = _extract_variants(resp.text)
-                    if variants:
-                        return {
-                            "success": True,
-                            "variants": variants,
-                            "variants_json": json.dumps(variants, ensure_ascii=False),
-                        }
-                last_error = "Google Gemini returned empty or invalid reply variants."
-            except Exception as e:
-                logger.error(f"Gemini generate_reply_variants error: {_scrub(e)}")
-                last_error = format_ai_error(e, provider="gemini")
+                        custom_key=custom_key,
+                        tenant_id=tenant_id,
+                        model_name=gem_model,
+                        timeout=12.0,
+                    )
+                    await asyncio.to_thread(
+                        log_gemini_usage,
+                        resp,
+                        tenant_id=tenant_id,
+                        task_type=task_type or "variants",
+                        model_name=gem_model,
+                    )
+                    if resp and resp.text:
+                        variants = _extract_variants(resp.text)
+                        if variants:
+                            return {
+                                "success": True,
+                                "variants": variants,
+                                "variants_json": json.dumps(variants, ensure_ascii=False),
+                            }
+                    last_error = "Google Gemini returned empty or invalid reply variants."
+                except Exception as e:
+                    logger.error(f"Gemini generate_reply_variants ({gem_model}) error: {_scrub(e)}")
+                    last_error = format_ai_error(e, provider="gemini")
+                    if any(tok in str(e) for tok in ("401", "403", "API_KEY_INVALID", "PERMISSION_DENIED")):
+                        break
 
     return {
         "success": False,

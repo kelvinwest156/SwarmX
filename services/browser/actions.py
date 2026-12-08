@@ -980,6 +980,7 @@ async def scrape_own_post_replies_action(
                 results.append(
                     {
                         "id": tweet_id,
+                        "tweet_id": tweet_id,
                         "author": f"@{author}" if author and not author.startswith("@") else author,
                         "text": tweet_text,
                         "url": f"https://x.com/{author}/status/{tweet_id}",
@@ -1048,6 +1049,7 @@ async def scrape_vip_tweets_action(
                     results.append(
                         {
                             "id": tweet_id,
+                            "tweet_id": tweet_id,
                             "author": f"@{author}" if author and not author.startswith("@") else author,
                             "text": tweet_text,
                             "url": f"https://x.com/{author}/status/{tweet_id}",

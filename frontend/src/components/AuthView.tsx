@@ -9,6 +9,7 @@ import {
   resetPasswordForEmail,
   updateUserPassword,
 } from "@/lib/supabase";
+import { buildApiUrl } from "@/lib/api";
 
 interface AuthViewProps {
   onAuthenticated?: (
@@ -106,7 +107,7 @@ export default function AuthView({
 
     try {
       const clientOrigin = typeof window !== "undefined" ? window.location.origin : undefined;
-      const res = await fetch("/api/auth/forgot-password", {
+      const res = await fetch(buildApiUrl("/api/auth/forgot-password"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: cleanEmail, app_url: clientOrigin }),
@@ -155,7 +156,7 @@ export default function AuthView({
 
     try {
       if (resetToken.trim()) {
-        const res = await fetch("/api/auth/reset-password", {
+        const res = await fetch(buildApiUrl("/api/auth/reset-password"), {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ token: resetToken.trim(), new_password: password }),
@@ -229,7 +230,7 @@ export default function AuthView({
 
     try {
       const endpoint = mode === "signin" ? "/api/auth/signin" : "/api/auth/signup";
-      const res = await fetch(endpoint, {
+      const res = await fetch(buildApiUrl(endpoint), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({

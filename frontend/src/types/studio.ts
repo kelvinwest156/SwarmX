@@ -178,6 +178,8 @@ export interface RadarTopic {
   source?: string;
   url: string;
   summary?: string;
+  hook_summary?: string;
+  suggested_query?: string;
   angle?: string;
   relevance_score?: number;
 }

@@ -7,12 +7,14 @@ credential health checks, token accounting, and payload sanitization.
 import os
 import re
 import time
+import random
 import asyncio
 import hashlib
 import logging
 import threading
+import weakref
 from collections import OrderedDict
-from typing import Optional, Dict, Any, List, Tuple
+from typing import Optional, Dict, Any, List, Tuple, Callable, Awaitable, TypeVar
 
 logger = logging.getLogger("x_vibebot.services.ai_client")
 
@@ -76,28 +78,43 @@ _PLACEHOLDER_KEYS = frozenset({
 
 KNOWN_GEMINI_MODELS: List[Dict[str, str]] = [
     {
-        "id": "gemini-2.0-flash",
-        "name": "Gemini 2.0 Flash (Recommended - 1,500 req/day)",
-        "description": "Google's high-speed production model with generous 1,500 requests/day quota."
+        "id": "gemini-2.5-flash-lite",
+        "name": "Gemini 2.5 Flash-Lite (Recommended - High Quota)",
+        "description": "Fast, cost-efficient Flash-Lite model with dedicated per-model RPM/RPD budget."
     },
     {
-        "id": "gemini-1.5-flash",
-        "name": "Gemini 1.5 Flash (Production Standard - 1,500 req/day)",
-        "description": "Battle-tested, reliable Flash model with 1,500 requests/day headroom."
+        "id": "gemini-3.1-flash-lite",
+        "name": "Gemini 3.1 Flash-Lite (High Throughput)",
+        "description": "Latest high-speed Flash-Lite model optimized for rapid evaluations & drafts."
     },
     {
-        "id": "gemini-1.5-flash-8b",
-        "name": "Gemini 1.5 Flash 8B (High Speed & Quota)",
-        "description": "Ultra-lightweight, lowest-latency model for rapid evaluations."
+        "id": "gemini-3-flash-preview",
+        "name": "Gemini 3 Flash Preview",
+        "description": "Next-generation Gemini 3 Flash reasoning and multimodal model."
     },
     {
         "id": "gemini-2.5-flash",
         "name": "Gemini 2.5 Flash",
-        "description": "Next-generation Flash model preview."
+        "description": "Balanced Gemini 2.5 Flash workhorse model."
     },
 ]
 
-_VALID_GEMINI_MODELS = frozenset({m["id"] for m in KNOWN_GEMINI_MODELS} | {"gemini-1.5-pro"})
+_DEFAULT_GEMINI_MODEL = "gemini-2.5-flash-lite"
+_GEMINI_FALLBACK_ORDER = (
+    "gemini-2.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-2.5-flash",
+    "gemini-3-flash-preview",
+)
+_RETIRED_GEMINI_MODELS = frozenset({
+    "gemini-1.5-flash",
+    "gemini-1.5-flash-8b",
+    "gemini-1.5-pro",
+    "gemini-2.0-flash",
+    "gemini-2.0-flash-lite",
+    "gemini-3.8-flash",
+})
+_GEMINI_MODEL_PATTERN = re.compile(r"^gemini-[a-z0-9.\-]+$")
 _VALID_DEEPSEEK_MODELS = frozenset({"deepseek-chat", "deepseek-reasoner"})
 
 KNOWN_DEEPSEEK_MODELS: List[Dict[str, str]] = [
@@ -243,10 +260,14 @@ def sanitize_model_for_provider(provider: str, model_name: Optional[str] = None)
     elif provider == "gemini":
         if model_name:
             clean = model_name.strip().lower().removeprefix("models/")
-            if clean in _VALID_GEMINI_MODELS:
+            if clean in _RETIRED_GEMINI_MODELS:
+                return _DEFAULT_GEMINI_MODEL
+            if _GEMINI_MODEL_PATTERN.match(clean):
                 return clean
-        env_gem = (os.getenv("GEMINI_MODEL") or "gemini-2.0-flash").strip().lower().removeprefix("models/")
-        return env_gem if env_gem in _VALID_GEMINI_MODELS else "gemini-2.0-flash"
+        env_gem = (os.getenv("GEMINI_MODEL") or _DEFAULT_GEMINI_MODEL).strip().lower().removeprefix("models/")
+        if env_gem not in _RETIRED_GEMINI_MODELS and _GEMINI_MODEL_PATTERN.match(env_gem):
+            return env_gem
+        return _DEFAULT_GEMINI_MODEL
     return model_name or "deepseek-chat"
 
 
@@ -271,6 +292,489 @@ def get_active_provider(
     return "deepseek"
 
 
+# ==============================================================================
+# AI Rate-Limit Governor, Pacer, Provider Circuit-Breaker & Singleflight
+# ==============================================================================
+
+T = TypeVar("T")
+
+_governor_lock = threading.Lock()
+_loop_governor_state: "weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, Dict[str, Any]]" = (
+    weakref.WeakKeyDictionary()
+)
+# Keyed by (provider, key_hash, clean_model_or_wildcard) so Gemini per-project/per-model quotas isolate cleanly
+_provider_cooldown_until: Dict[Tuple[str, str, str], float] = {}
+# Keyed by (provider, key_hash) -> monotonic deadline to enforce ~14 RPM (4.2s) Free-Tier pacing
+_free_tier_pacing_until: Dict[Tuple[str, str], float] = {}
+
+
+def _get_loop_state() -> Dict[str, Any]:
+    loop = asyncio.get_running_loop()
+    with _governor_lock:
+        st = _loop_governor_state.get(loop)
+        if st is None:
+            st = {
+                "semaphores": {},
+                "pace_locks": {},
+                "next_slot_at": {},
+                "singleflight": {},
+            }
+            _loop_governor_state[loop] = st
+        return st
+
+
+def _key_fingerprint(
+    provider: str,
+    custom_key: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+) -> Optional[Tuple[str, str]]:
+    """Returns a non-reversible (provider, sha256[:16]) fingerprint for governor isolation."""
+    prov = (provider or "deepseek").strip().lower()
+    api_key = _resolve_api_key(prov, custom_key=custom_key, tenant_id=tenant_id)
+    if not api_key:
+        return None
+    digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()[:16]
+    return (prov, digest)
+
+
+def is_ai_rate_limit_error(exc_or_msg: Any) -> bool:
+    """Detects HTTP 429 / RESOURCE_EXHAUSTED / RPM rate-limit errors (without masking low balance)."""
+    if exc_or_msg is None:
+        return False
+    status_code = getattr(exc_or_msg, "status_code", None)
+    if status_code is None:
+        resp = getattr(exc_or_msg, "response", None)
+        status_code = getattr(resp, "status_code", None) if resp is not None else None
+    if status_code == 429:
+        return True
+
+    raw = str(exc_or_msg)
+    lower = raw.lower()
+    if "insufficient balance" in lower and "429" not in lower and "rate_limit" not in lower:
+        return False
+    return (
+        "429" in lower
+        or "resource_exhausted" in lower
+        or "rate_limit" in lower
+        or "rate limit" in lower
+        or "too many requests" in lower
+        or "requests per min" in lower
+    )
+
+
+def extract_retry_after_seconds(exc_or_msg: Any, default: float = 35.0) -> float:
+    """Extracts retry-after seconds from headers or error text, clamped cleanly to [5, 90]."""
+    try:
+        resp = getattr(exc_or_msg, "response", None)
+        headers = getattr(resp, "headers", None) if resp is not None else None
+        if headers:
+            ra = headers.get("retry-after") or headers.get("Retry-After")
+            if ra is not None:
+                val = float(str(ra).strip())
+                return max(5.0, min(90.0, val))
+    except Exception:
+        pass
+
+    raw = str(exc_or_msg or "")
+    m = re.search(
+        r'(?:retry[_\s\-]*(?:in|after|delay)["\']?\s*[:=]?\s*["\']?)(\d+(?:\.\d+)?)\s*(?:s|sec|seconds)?',
+        raw,
+        flags=re.IGNORECASE,
+    )
+    if m:
+        try:
+            return max(5.0, min(90.0, float(m.group(1))))
+        except Exception:
+            pass
+    return max(5.0, min(90.0, float(default)))
+
+
+def classify_ai_quota_error(exc_or_msg: Any) -> Dict[str, Any]:
+    """
+    Inspects Google Gemini QuotaFailure / RetryInfo or generic 429 payloads:
+    - Detects PerDay / RPD / limit:0 exhaustion (do NOT retry with sleep)
+    - Detects FreeTier quota dimensions (triggering conservative ~14 RPM pacing)
+    - Extracts RetryInfo.retryDelay / retry-after seconds
+    """
+    raw = str(exc_or_msg or "")
+    lower = raw.lower()
+    retry_after = extract_retry_after_seconds(exc_or_msg, default=35.0)
+    is_daily = bool(
+        re.search(r"(?:perday|requestsperday|\brpd\b|per_day)", lower)
+        or re.search(r'"?quotaValue"?\s*[:=]\s*"?0"?(?:\D|$)', raw)
+        or re.search(r"\blimit\s*:\s*0(?:\D|$)", lower)
+    )
+    is_free_tier = ("freetier" in lower) or ("free_tier" in lower) or ("free tier" in lower)
+    return {
+        "is_daily": is_daily,
+        "is_free_tier": is_free_tier,
+        "retry_after": retry_after,
+    }
+
+
+def _normalize_cooldown_model(provider: str, model_name: Optional[str]) -> str:
+    if not model_name:
+        return "*"
+    clean = str(model_name).strip().lower().removeprefix("models/")
+    return clean or "*"
+
+
+def mark_provider_rate_limited(
+    provider: str,
+    custom_key: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    cooldown_sec: float = 35.0,
+    model_name: Optional[str] = None,
+) -> None:
+    """Marks a (provider, key_hash, model_or_*) temporarily cooling down."""
+    fp = _key_fingerprint(provider, custom_key=custom_key, tenant_id=tenant_id)
+    if fp is None:
+        return
+    mkey = _normalize_cooldown_model(fp[0], model_name)
+    full_key = (fp[0], fp[1], mkey)
+    until = time.monotonic() + max(5.0, min(86400.0, float(cooldown_sec)))
+    with _governor_lock:
+        prev = _provider_cooldown_until.get(full_key, 0.0)
+        if until > prev:
+            _provider_cooldown_until[full_key] = until
+        if len(_provider_cooldown_until) > 512:
+            now = time.monotonic()
+            for k in [kk for kk, v in _provider_cooldown_until.items() if v <= now]:
+                _provider_cooldown_until.pop(k, None)
+
+
+def mark_free_tier_pacing(
+    provider: str,
+    custom_key: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    duration_sec: float = 900.0,
+) -> None:
+    """Enables adaptive Free-Tier RPM pacing (~4.2s / ~14 RPM) on a key for `duration_sec`."""
+    fp = _key_fingerprint(provider, custom_key=custom_key, tenant_id=tenant_id)
+    if fp is None:
+        return
+    until = time.monotonic() + max(30.0, float(duration_sec))
+    with _governor_lock:
+        if until > _free_tier_pacing_until.get(fp, 0.0):
+            _free_tier_pacing_until[fp] = until
+
+
+def _is_model_cooling(fp: Tuple[str, str], clean_model: Optional[str], now: float) -> Tuple[bool, float]:
+    wildcard_until = _provider_cooldown_until.get((fp[0], fp[1], "*"), 0.0)
+    if wildcard_until > now:
+        return True, round(wildcard_until - now, 2)
+    if clean_model:
+        model_until = _provider_cooldown_until.get((fp[0], fp[1], clean_model), 0.0)
+        if model_until > now:
+            return True, round(model_until - now, 2)
+        if model_until > 0.0:
+            _provider_cooldown_until.pop((fp[0], fp[1], clean_model), None)
+    return False, 0.0
+
+
+def get_healthy_gemini_models(
+    preferred_model: Optional[str] = None,
+    custom_key: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    limit: int = 2,
+) -> List[str]:
+    """
+    Returns up to `limit` active, non-retired Gemini models that are NOT cooling down
+    for this key/project, honoring Gemini's per-project/per-model quota isolation.
+    """
+    candidates_raw: List[str] = []
+    cached = get_cached_working_gemini_model(tenant_id)
+    if cached:
+        candidates_raw.append(sanitize_model_for_provider("gemini", cached))
+    if preferred_model and preferred_model != "auto":
+        candidates_raw.append(sanitize_model_for_provider("gemini", preferred_model))
+    candidates_raw.extend(_GEMINI_FALLBACK_ORDER)
+
+    deduped = list(dict.fromkeys(m for m in candidates_raw if m and m not in _RETIRED_GEMINI_MODELS))
+    fp = _key_fingerprint("gemini", custom_key=custom_key, tenant_id=tenant_id)
+    if fp is None:
+        return deduped[:limit]
+
+    now = time.monotonic()
+    healthy: List[str] = []
+    with _governor_lock:
+        for m in deduped:
+            cooling, _ = _is_model_cooling(fp, m, now)
+            if not cooling:
+                healthy.append(m)
+                if len(healthy) >= max(1, limit):
+                    break
+    return healthy
+
+
+def is_provider_cooling_down(
+    provider: str,
+    custom_key: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    model_name: Optional[str] = None,
+) -> Tuple[bool, float]:
+    """
+    Returns (is_cooling, remaining_seconds) for (provider, key_hash[, model_name]).
+    For Gemini without `model_name`, returns False as long as at least one healthy
+    Flash/Flash-Lite model bucket remains available on that key.
+    """
+    prov = (provider or "deepseek").strip().lower()
+    fp = _key_fingerprint(prov, custom_key=custom_key, tenant_id=tenant_id)
+    if fp is None:
+        return False, 0.0
+    now = time.monotonic()
+
+    if model_name is not None:
+        clean_m = _normalize_cooldown_model(prov, model_name)
+        with _governor_lock:
+            return _is_model_cooling(fp, clean_m, now)
+
+    if prov == "gemini":
+        with _governor_lock:
+            active_rems = [
+                v - now
+                for (p, kh, m), v in _provider_cooldown_until.items()
+                if p == "gemini" and kh == fp[1] and v > now
+            ]
+            wildcard_rem = _provider_cooldown_until.get(("gemini", fp[1], "*"), 0.0) - now
+        # Cool down Gemini provider-wide if wildcard is set or >= 2 distinct models hit 429
+        if wildcard_rem > 0 or len(active_rems) >= 2:
+            return True, round(min(active_rems), 2) if active_rems else 35.0
+        return False, 0.0
+
+    with _governor_lock:
+        rems = [
+            v - now
+            for (p, kh, _), v in _provider_cooldown_until.items()
+            if p == prov and kh == fp[1] and v > now
+        ]
+        if rems:
+            return True, round(min(rems), 2)
+    return False, 0.0
+
+
+def has_alternate_provider(
+    provider: str,
+    custom_key: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+) -> bool:
+    """Returns True if the secondary provider has a configured key and is NOT cooling down."""
+    alt = "deepseek" if (provider or "").strip().lower() == "gemini" else "gemini"
+    alt_fp = _key_fingerprint(alt, custom_key=custom_key, tenant_id=tenant_id)
+    if alt_fp is None:
+        return False
+    cooling, _ = is_provider_cooling_down(alt, custom_key=custom_key, tenant_id=tenant_id)
+    return not cooling
+
+
+def clear_ai_governor_state() -> None:
+    """Resets in-memory cooldowns and pacing slots (primarily for isolated tests)."""
+    with _governor_lock:
+        _provider_cooldown_until.clear()
+        _free_tier_pacing_until.clear()
+        _loop_governor_state.clear()
+
+
+def _get_concurrency_limit(provider: str) -> int:
+    if provider == "gemini":
+        try:
+            return max(1, int(os.getenv("AI_MAX_CONCURRENCY_GEMINI", "2")))
+        except ValueError:
+            return 2
+    try:
+        return max(1, int(os.getenv("AI_MAX_CONCURRENCY_DEEPSEEK", "4")))
+    except ValueError:
+        return 4
+
+
+def get_effective_min_interval(
+    provider: str,
+    fp: Optional[Tuple[str, str]] = None,
+    *,
+    honor_env_override: bool = False,
+) -> float:
+    """
+    Returns minimum inter-request spacing for a provider/key.
+    Applies ~4.2s (~14 RPM) adaptive Free-Tier pacing whenever FreeTier quotas were triggered on `fp`.
+    """
+    prov = (provider or "deepseek").strip().lower()
+    env_name = "AI_MIN_INTERVAL_GEMINI_SEC" if prov == "gemini" else "AI_MIN_INTERVAL_DEEPSEEK_SEC"
+    raw_env = os.getenv(env_name)
+    default_val = 1.1 if prov == "gemini" else 0.3
+
+    try:
+        base = max(0.0, float(raw_env)) if raw_env is not None else default_val
+    except ValueError:
+        base = default_val
+
+    if honor_env_override and raw_env is not None:
+        return base
+
+    if prov == "gemini" and fp is not None:
+        with _governor_lock:
+            ft_until = _free_tier_pacing_until.get(fp, 0.0)
+        if ft_until > time.monotonic():
+            return max(base, 4.2)
+    return base
+
+
+async def _acquire_pacing_slot(fp: Tuple[str, str]) -> None:
+    """Staggers consecutive requests on the same key cleanly without holding the lock while sleeping."""
+    prov = fp[0]
+    min_interval = get_effective_min_interval(prov, fp=fp, honor_env_override=True)
+    if min_interval <= 0.0:
+        return
+    st = _get_loop_state()
+    with _governor_lock:
+        lock = st["pace_locks"].get(fp)
+        if lock is None:
+            lock = asyncio.Lock()
+            st["pace_locks"][fp] = lock
+
+    async with lock:
+        now = time.monotonic()
+        prev_next = st["next_slot_at"].get(fp, now)
+        scheduled_at = max(now, prev_next)
+        st["next_slot_at"][fp] = scheduled_at + min_interval
+        wait_sec = scheduled_at - now
+
+    if wait_sec > 0.0:
+        await asyncio.sleep(wait_sec)
+
+
+async def run_governed_ai_call(
+    provider: str,
+    coro_factory: Callable[[], Awaitable[T]],
+    *,
+    custom_key: Optional[str] = None,
+    tenant_id: Optional[str] = None,
+    model_name: Optional[str] = None,
+    timeout: float = 22.0,
+    max_retries: int = 2,
+) -> T:
+    """
+    Executes an async AI SDK call with:
+    - Per-(provider, key_hash) concurrency semaphore + RPM spacing (adaptive 4.2s on Free Tier)
+    - Per-model 429 cooldown circuit-breaker distinguishing PerMinute (RetryInfo) vs PerDay/limit:0
+    - Immediate failover to another healthy model bucket or healthy alternate provider
+    - Exponential backoff with jitter only for PerMinute limits when no fallback remains
+    - Single transient retry for 502/503/504/timeout errors
+    """
+    prov = (provider or "deepseek").strip().lower()
+    fp = _key_fingerprint(prov, custom_key=custom_key, tenant_id=tenant_id) or (prov, "default")
+
+    st = _get_loop_state()
+    with _governor_lock:
+        sem = st["semaphores"].get(fp)
+        if sem is None:
+            sem = asyncio.Semaphore(_get_concurrency_limit(prov))
+            st["semaphores"][fp] = sem
+
+    last_err: Optional[BaseException] = None
+    transient_retried = False
+    rate_retries = 0
+
+    while True:
+        async with sem:
+            await _acquire_pacing_slot(fp)
+            try:
+                return await asyncio.wait_for(coro_factory(), timeout=timeout)
+            except asyncio.CancelledError:
+                raise
+            except asyncio.TimeoutError as te:
+                last_err = te
+                if not transient_retried:
+                    transient_retried = True
+                    await asyncio.sleep(0.8 + random.uniform(0.1, 0.5))
+                    continue
+                raise
+            except Exception as exc:
+                last_err = exc
+                if is_ai_rate_limit_error(exc):
+                    qinfo = classify_ai_quota_error(exc)
+                    cooldown_sec = 3600.0 if qinfo["is_daily"] else qinfo["retry_after"]
+                    mark_provider_rate_limited(
+                        prov,
+                        custom_key=custom_key,
+                        tenant_id=tenant_id,
+                        cooldown_sec=cooldown_sec,
+                        model_name=model_name,
+                    )
+                    if prov == "gemini" and qinfo["is_free_tier"]:
+                        mark_free_tier_pacing(prov, custom_key=custom_key, tenant_id=tenant_id)
+
+                    if qinfo["is_daily"]:
+                        logger.info(
+                            f"{prov.capitalize()} model '{model_name or '*'}' hit daily RPD/tier quota; switching immediately without sleep."
+                        )
+                        raise
+
+                    has_other_model = (
+                        prov == "gemini"
+                        and model_name is not None
+                        and bool(get_healthy_gemini_models(None, custom_key=custom_key, tenant_id=tenant_id))
+                    )
+                    if has_other_model or has_alternate_provider(prov, custom_key=custom_key, tenant_id=tenant_id):
+                        logger.info(
+                            f"{prov.capitalize()} model '{model_name or '*'}' rate-limited ({int(cooldown_sec)}s cooldown); failing over immediately."
+                        )
+                        raise
+
+                    if rate_retries < max_retries:
+                        backoff = min(15.0, max(1.8 * (2 ** rate_retries), min(12.0, qinfo["retry_after"] * 0.25))) + random.uniform(0.3, 1.2)
+                        rate_retries += 1
+                        logger.info(
+                            f"{prov.capitalize()} PerMinute rate limit (attempt {rate_retries}/{max_retries}); backing off {backoff:.2f}s..."
+                        )
+                        await asyncio.sleep(backoff)
+                        continue
+                    raise
+
+                err_str = str(exc)
+                err_lower = err_str.lower()
+                is_fatal_auth = any(
+                    tok in err_lower
+                    for tok in ("401", "403", "400", "404", "not_found", "authentication", "api_key_invalid", "invalid_api_key", "permission_denied", "balance")
+                )
+                is_transient = (
+                    not is_fatal_auth
+                    and any(
+                        tok in err_lower
+                        for tok in ("502", "503", "504", "unavailable", "connection", "reset by peer", "temporarily", "overloaded")
+                    )
+                )
+                if is_transient and not transient_retried:
+                    transient_retried = True
+                    await asyncio.sleep(0.8 + random.uniform(0.1, 0.5))
+                    continue
+                raise
+
+    assert last_err is not None
+    raise last_err
+
+
+async def run_singleflight(key: str, coro_factory: Callable[[], Awaitable[T]]) -> T:
+    """
+    Coalesces concurrent identical in-flight async operations on the same event loop
+    so cold-cache bursts trigger only 1 upstream AI/HTTP call.
+    """
+    st = _get_loop_state()
+    sf: Dict[str, asyncio.Task] = st["singleflight"]
+    existing = sf.get(key)
+    if existing is not None and not existing.done():
+        return await asyncio.shield(existing)
+
+    task = asyncio.create_task(coro_factory())
+    sf[key] = task
+
+    def _cleanup(done_task: asyncio.Task) -> None:
+        if sf.get(key) is done_task:
+            sf.pop(key, None)
+
+    task.add_done_callback(_cleanup)
+    return await asyncio.shield(task)
+
+
 def get_best_available_model(
     task_type: str = "general",
     custom_key: Optional[str] = None,
@@ -278,23 +782,30 @@ def get_best_available_model(
 ) -> Tuple[str, str]:
     """
     Intelligently determines the best provider and model for the task at execution time.
-    Priority honors custom_key / tenant BYOK key / AI_PROVIDER preference, then falls back cleanly.
+    Honors custom_key / tenant BYOK key / AI_PROVIDER preference, checks active 429 cooldown
+    circuit-breakers, and fails over cleanly to the healthy alternate provider when available.
     """
     provider = get_active_provider(custom_key=custom_key, tenant_id=tenant_id)
-    if provider == "deepseek":
-        ds_client = get_deepseek_client(custom_key=custom_key, tenant_id=tenant_id)
-        if ds_client:
-            return "deepseek", sanitize_model_for_provider("deepseek")
-        gemini_client = get_gemini_client(custom_key=custom_key, tenant_id=tenant_id)
-        if gemini_client:
-            return "gemini", sanitize_model_for_provider("gemini")
-    else:
-        gemini_client = get_gemini_client(custom_key=custom_key, tenant_id=tenant_id)
-        if gemini_client:
-            return "gemini", sanitize_model_for_provider("gemini")
-        ds_client = get_deepseek_client(custom_key=custom_key, tenant_id=tenant_id)
-        if ds_client:
-            return "deepseek", sanitize_model_for_provider("deepseek")
+    alt_provider = "gemini" if provider == "deepseek" else "deepseek"
+
+    def _has_client(prov: str) -> bool:
+        if prov == "deepseek":
+            return bool(get_deepseek_client(custom_key=custom_key, tenant_id=tenant_id))
+        return bool(get_gemini_client(custom_key=custom_key, tenant_id=tenant_id))
+
+    primary_ready = _has_client(provider)
+    alt_ready = _has_client(alt_provider)
+
+    if primary_ready:
+        primary_cooling, _ = is_provider_cooling_down(provider, custom_key=custom_key, tenant_id=tenant_id)
+        if primary_cooling and alt_ready:
+            alt_cooling, _ = is_provider_cooling_down(alt_provider, custom_key=custom_key, tenant_id=tenant_id)
+            if not alt_cooling:
+                return alt_provider, sanitize_model_for_provider(alt_provider)
+        return provider, sanitize_model_for_provider(provider)
+
+    if alt_ready:
+        return alt_provider, sanitize_model_for_provider(alt_provider)
 
     return "deepseek", "deepseek-chat"
 
@@ -597,7 +1108,7 @@ async def _test_gemini_api(
             logger.debug(f"Model list fallback notice: {_scrub(list_err)}")
 
         if not discovered_models:
-            for candidate in ["gemini-2.0-flash", "gemini-1.5-flash", "gemini-1.5-flash-8b", "gemini-2.5-flash"]:
+            for candidate in _GEMINI_FALLBACK_ORDER:
                 try:
                     await asyncio.wait_for(
                         client.aio.models.generate_content(
@@ -617,9 +1128,9 @@ async def _test_gemini_api(
         if discovered_models:
             discovered_models.sort(
                 key=lambda x: (
-                    0 if x["id"] == "gemini-2.0-flash" else
-                    (1 if x["id"] == "gemini-1.5-flash" else
-                    (2 if x["id"] == "gemini-1.5-flash-8b" else
+                    0 if x["id"] == "gemini-2.5-flash-lite" else
+                    (1 if x["id"] == "gemini-3.1-flash-lite" else
+                    (2 if x["id"] == "gemini-3-flash-preview" else
                     (3 if x["id"] == "gemini-2.5-flash" else
                     (4 if "flash" in x["id"] else 5))))
                 )
@@ -928,3 +1439,70 @@ def check_tenant_token_budget(tenant_id: str = "default") -> Tuple[bool, int, in
 async def async_check_tenant_token_budget(tenant_id: str = "default") -> Tuple[bool, int, int]:
     """Non-blocking async wrapper for check_tenant_token_budget using asyncio.to_thread."""
     return await asyncio.to_thread(check_tenant_token_budget, tenant_id)
+
+
+def check_agent_token_budget(
+    tenant_id: str = "default",
+    agent_name: str = "scout",
+    max_tokens_daily: Optional[int] = None,
+) -> Tuple[bool, int, int]:
+    """
+    Checks tenant-wide daily AI token budget AND optional per-agent `max_tokens_daily` budget.
+    Returns (allowed, used_today, cap).
+    """
+    eff_tid = (tenant_id or "default").strip() or "default"
+    allowed, tenant_used, tenant_cap = check_tenant_token_budget(eff_tid)
+    if not allowed:
+        return False, tenant_used, tenant_cap
+
+    if max_tokens_daily is None:
+        return True, tenant_used, tenant_cap
+
+    try:
+        agent_cap = int(max_tokens_daily)
+    except Exception:
+        return True, tenant_used, tenant_cap
+
+    if agent_cap <= 0:
+        return True, tenant_used, tenant_cap
+
+    try:
+        from datetime import datetime
+        from sqlalchemy import func
+        from database import SessionLocal
+        from models import TokenUsageLog
+
+        today_start = datetime.utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
+        task_label = f"agent:{agent_name}"
+        db = SessionLocal()
+        try:
+            agent_used = (
+                db.query(
+                    func.coalesce(
+                        func.sum(TokenUsageLog.prompt_tokens + TokenUsageLog.completion_tokens),
+                        0,
+                    )
+                )
+                .filter(
+                    TokenUsageLog.tenant_id == eff_tid,
+                    TokenUsageLog.task_type == task_label,
+                    TokenUsageLog.timestamp >= today_start,
+                )
+                .scalar()
+            )
+            used_val = int(agent_used or 0)
+            return (used_val < agent_cap), used_val, agent_cap
+        finally:
+            db.close()
+    except Exception as e:
+        logger.debug(f"Agent token budget check notice ({eff_tid}/{agent_name}): {_scrub(e)}")
+        return True, 0, agent_cap
+
+
+async def async_check_agent_token_budget(
+    tenant_id: str = "default",
+    agent_name: str = "scout",
+    max_tokens_daily: Optional[int] = None,
+) -> Tuple[bool, int, int]:
+    """Non-blocking async wrapper for check_agent_token_budget using asyncio.to_thread."""
+    return await asyncio.to_thread(check_agent_token_budget, tenant_id, agent_name, max_tokens_daily)

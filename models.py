@@ -368,7 +368,7 @@ class GenerateOriginalPayload(BaseModel):
 class TopicDraftPayload(BaseModel):
     """Payload for turning a Google News radar trend into a draft."""
     title: str = Field(..., min_length=1, max_length=300, description="News story headline")
-    source: str = Field(..., min_length=1, max_length=128, description="Publisher name")
+    source: str = Field("Web Radar", min_length=1, max_length=128, description="Publisher name")
     url: str = Field(..., min_length=1, max_length=1024, description="Article URL")
     hook_summary: Optional[str] = Field("", max_length=1000, description="Story summary hook")
     suggested_query: Optional[str] = Field("", max_length=128, description="Suggested X search query")
