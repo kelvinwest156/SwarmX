@@ -170,6 +170,7 @@ export default function ConnectAccountModal({
 
   const handleConnectToken = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isConnectingToken) return;
     const cleanToken = authToken.trim();
     if (!cleanToken) {
       setFeedback({ text: "Please enter your X auth_token cookie or session JSON.", isError: true });
@@ -183,7 +184,7 @@ export default function ConnectAccountModal({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ auth_token: cleanToken }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.is_logged_in) {
         notify(data.message || `Connected as ${data.linked_username || "your account"}!`);
         onSessionUpdated();

@@ -386,7 +386,21 @@ async def connect_session_endpoint(
         worker._tenant_id = tenant_id
         await _cancel_worker_login_watcher(worker)
 
-        is_logged = await worker.import_cookies(cookies, verify_live=True)
+        try:
+            is_logged = await asyncio.wait_for(
+                worker.import_cookies(cookies, verify_live=True),
+                timeout=35.0,
+            )
+        except asyncio.TimeoutError:
+            logger.warning(f"Connect session timed out for tenant '{tenant_id}'; resetting worker.")
+            try:
+                await worker.stop()
+            except Exception:
+                pass
+            raise HTTPException(
+                status_code=504,
+                detail="Session verification timed out on the server. Please try again in a few seconds.",
+            )
         state.tenant_login_states[tenant_id] = is_logged
         if tenant_id == "default":
             state.is_session_logged_in = is_logged

@@ -256,6 +256,7 @@ export default function OnboardingConnectView({
   };
 
   const handleConnectToken = async () => {
+    if (connectingX) return;
     const clean = xTokenInput.trim();
     if (!clean) {
       setXFeedback({ text: "Paste your X auth_token cookie or cookie JSON first.", isError: true });
@@ -269,7 +270,7 @@ export default function OnboardingConnectView({
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ auth_token: clean }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (res.ok && data.is_logged_in) {
         setXTokenInput("");
         showToast(`Connected ${data.linked_username || "X account"} · Session live`);
@@ -280,8 +281,11 @@ export default function OnboardingConnectView({
           isError: true,
         });
       }
-    } catch {
-      setXFeedback({ text: "Failed to connect session token.", isError: true });
+    } catch (err: unknown) {
+      setXFeedback({
+        text: err instanceof Error ? err.message : "Failed to connect session token.",
+        isError: true,
+      });
     } finally {
       setConnectingX(false);
     }

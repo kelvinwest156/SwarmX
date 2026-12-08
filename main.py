@@ -221,6 +221,7 @@ app.add_middleware(
         "X-RateLimit-Type",
         "Retry-After",
     ],
+    max_age=3600,
 )
 app.add_middleware(SecurityHeadersMiddleware)
 

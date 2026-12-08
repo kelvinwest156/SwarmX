@@ -145,6 +145,7 @@ export default function HomePage() {
 
   const isRefreshingRef = useRef(false);
   const syncEtagRef = useRef<string | null>(null);
+  const lastSyncAtRef = useRef<number>(0);
   const rateLimitedUntilRef = useRef<number>(0);
   const last429NoticeRef = useRef<number>(0);
 
@@ -318,7 +319,30 @@ export default function HomePage() {
       }
       const headers = new Headers(options.headers || {});
       if (authToken) headers.set("Authorization", `Bearer ${authToken}`);
-      const res = await fetch(buildApiUrl(url), { ...options, headers });
+      const isLongOp =
+        url.includes("/api/browser/connect-session") ||
+        url.includes("/api/agent/scan") ||
+        url.includes("/api/swarm/");
+      const timeoutMs = isLongOp ? 45000 : 25000;
+      const controller = !options.signal ? new AbortController() : null;
+      const timer = controller
+        ? setTimeout(() => controller.abort(), timeoutMs)
+        : null;
+      let res: Response;
+      try {
+        res = await fetch(buildApiUrl(url), {
+          ...options,
+          headers,
+          signal: options.signal ?? controller?.signal,
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          throw new Error("Request timed out — server took too long to respond. Please try again.");
+        }
+        throw err;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
       if (res.status === 429) {
         const rlType = (res.headers.get("X-RateLimit-Type") || "").toLowerCase();
         // Business plan/queue/action caps and single AI failover warnings must NOT lock out background sync
@@ -379,6 +403,7 @@ export default function HomePage() {
         ];
         if (includeAnalytics) calls.push(apiFetch("/api/analytics"));
         const [syncRes, aRes] = await Promise.all(calls);
+        lastSyncAtRef.current = Date.now();
 
         if (syncRes && syncRes.status === 304) {
           const etag304 = syncRes.headers.get("ETag");
@@ -417,6 +442,7 @@ export default function HomePage() {
       if (res.ok) {
         const nextEtag = res.headers.get("ETag");
         if (nextEtag) syncEtagRef.current = nextEtag;
+        lastSyncAtRef.current = Date.now();
         const data = await res.json();
         if (data.user && data.user.email) {
           setUserProfile({ email: data.user.email, name: data.user.name, uid: data.user.uid });
@@ -440,10 +466,22 @@ export default function HomePage() {
   }, [apiFetch]);
 
   const isUserAuthenticated = Boolean(userProfile?.email || authToken);
+  const onboardingDone =
+    typeof window !== "undefined" &&
+    Boolean(tenantId) &&
+    localStorage.getItem(`swarm_onboarding_done_${tenantId}`) === "true";
+  const showOnboarding = Boolean(
+    ready && (forceOnboarding || (!status?.is_logged_in && !onboardingDone && !onboardingBypassed))
+  );
+  const isXConnected = Boolean(status?.is_logged_in);
 
   useEffect(() => {
     if (!isUserAuthenticated) return;
     void bootstrapDashboard();
+  }, [isUserAuthenticated, bootstrapDashboard]);
+
+  useEffect(() => {
+    if (!isUserAuthenticated || !ready || showOnboarding || !isXConnected) return;
     apiFetch("/api/analytics")
       .then(async (res) => {
         if (res.ok) setAnalytics(await res.json());
@@ -468,7 +506,9 @@ export default function HomePage() {
     }, 180000);
 
     const handleVisibility = () => {
-      if (!document.hidden) void refresh(false);
+      if (!document.hidden && Date.now() - lastSyncAtRef.current >= 15000) {
+        void refresh(false);
+      }
     };
     document.addEventListener("visibilitychange", handleVisibility);
 
@@ -477,7 +517,7 @@ export default function HomePage() {
       clearInterval(tAnalytics);
       document.removeEventListener("visibilitychange", handleVisibility);
     };
-  }, [isUserAuthenticated, bootstrapDashboard, refresh, loadHistory, apiFetch]);
+  }, [isUserAuthenticated, ready, showOnboarding, isXConnected, refresh, loadHistory, apiFetch]);
 
   const toggleAgent = async () => {
     if (!status) return;
@@ -856,12 +896,8 @@ export default function HomePage() {
     );
   }
 
-  const onboardingDone =
-    typeof window !== "undefined" &&
-    localStorage.getItem(`swarm_onboarding_done_${tenantId}`) === "true";
-
   // 8-Step Onboarding Wizard for new users (or if re-opened from Settings)
-  if (forceOnboarding || (!status?.is_logged_in && !onboardingDone && !onboardingBypassed)) {
+  if (showOnboarding) {
     return (
       <OnboardingConnectView
         userEmail={userProfile?.email}

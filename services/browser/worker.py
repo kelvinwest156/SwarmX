@@ -293,6 +293,16 @@ class XBrowserWorker:
             "--disable-infobars",
             "--disable-dev-shm-usage",
             "--disable-background-networking",
+            "--disable-gpu",
+            "--disable-software-rasterizer",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-extensions",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
+            "--disable-backgrounding-occluded-windows",
+            "--mute-audio",
+            "--js-flags=--max-old-space-size=256",
         ]
         if not use_headless:
             args.append("--new-window")
@@ -321,7 +331,10 @@ class XBrowserWorker:
             logger.info(f"Playwright routing through residential proxy: {clean_host}")
 
         try:
-            self._context = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
+            self._context = await asyncio.wait_for(
+                self._playwright.chromium.launch_persistent_context(**launch_kwargs),
+                timeout=20.0,
+            )
         except Exception as e:
             err_msg = str(e)
             if "ProcessSingleton" in err_msg or "0x20" in err_msg or "already in use" in err_msg:
@@ -329,7 +342,10 @@ class XBrowserWorker:
                 await kill_profile_browser_processes_async(self.profile_dir)
                 await asyncio.sleep(1.0)
                 try:
-                    self._context = await self._playwright.chromium.launch_persistent_context(**launch_kwargs)
+                    self._context = await asyncio.wait_for(
+                        self._playwright.chromium.launch_persistent_context(**launch_kwargs),
+                        timeout=20.0,
+                    )
                 except Exception:
                     await self._close_context_internal()
                     raise
@@ -565,34 +581,55 @@ class XBrowserWorker:
         Returns (is_logged_in, definitively_rejected_by_x).
         """
         logger.info("Checking live X session status at https://x.com/home...")
-        await page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=20000)
 
-        for _ in range(10):
+        async def _abort_heavy_assets(route):
+            if route.request.resource_type in ("image", "media", "font"):
+                await route.abort()
+            else:
+                await route.continue_()
+
+        routed = False
+        try:
+            try:
+                await page.route("**/*", _abort_heavy_assets)
+                routed = True
+            except Exception:
+                pass
+
+            await page.goto("https://x.com/home", wait_until="domcontentloaded", timeout=15000)
+
+            for _ in range(10):
+                current_url = (page.url or "").lower()
+                if "login" in current_url or "i/flow/login" in current_url or "account/access" in current_url:
+                    return False, True
+
+                for log_sel in _LOGGED_OUT_SELECTORS:
+                    try:
+                        if await page.query_selector(log_sel):
+                            return False, True
+                    except Exception:
+                        pass
+
+                for ok_sel in _LOGGED_IN_SELECTORS:
+                    try:
+                        if await page.query_selector(ok_sel):
+                            if "home" in current_url or "x.com" in current_url or "twitter.com" in current_url:
+                                return True, False
+                    except Exception:
+                        pass
+
+                await asyncio.sleep(0.3)
+
             current_url = (page.url or "").lower()
-            if "login" in current_url or "i/flow/login" in current_url or "account/access" in current_url:
+            if "login" in current_url or "i/flow/login" in current_url or "home" not in current_url:
                 return False, True
-
-            for log_sel in _LOGGED_OUT_SELECTORS:
+            return False, False
+        finally:
+            if routed:
                 try:
-                    if await page.query_selector(log_sel):
-                        return False, True
+                    await page.unroute("**/*", _abort_heavy_assets)
                 except Exception:
                     pass
-
-            for ok_sel in _LOGGED_IN_SELECTORS:
-                try:
-                    if await page.query_selector(ok_sel):
-                        if "home" in current_url or "x.com" in current_url or "twitter.com" in current_url:
-                            return True, False
-                except Exception:
-                    pass
-
-            await asyncio.sleep(0.3)
-
-        current_url = (page.url or "").lower()
-        if "login" in current_url or "i/flow/login" in current_url or "home" not in current_url:
-            return False, True
-        return False, False
 
     async def import_cookies(self, cookies: List[Dict[str, Any]], verify_live: bool = True) -> bool:
         """
