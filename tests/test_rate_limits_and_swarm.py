@@ -496,3 +496,35 @@ def test_etag_stable_during_cooldown_and_quota_429_headers(isolated_env):
             app.dependency_overrides.clear()
     finally:
         db.close()
+
+
+def test_trigger_swarm_agent_unpacks_tenant_tuple(isolated_env):
+    from fastapi.testclient import TestClient
+    import database as db_mod
+    from main import app
+    from core.dependencies import require_active_tenant_config
+    import routers.swarm as swarm_router
+
+    db = db_mod.SessionLocal()
+    try:
+        cfg = db_mod.get_agent_config(db, tenant_id="tuple_tenant")
+        called = {}
+
+        async def _fake_run(tenant_id: str, agent_name: str, manual: bool = False):
+            called["tenant_id"] = tenant_id
+            called["agent_name"] = agent_name
+            called["manual"] = manual
+            assert isinstance(tenant_id, str)
+            return {"status": "ok", "agent_name": agent_name}
+
+        app.dependency_overrides[require_active_tenant_config] = lambda: ("tuple_tenant", cfg)
+        try:
+            with patch.object(swarm_router, "run_swarm_agent", side_effect=_fake_run):
+                client = TestClient(app)
+                resp = client.post("/api/swarm/agents/curator/run")
+                assert resp.status_code == 200
+                assert called == {"tenant_id": "tuple_tenant", "agent_name": "curator", "manual": True}
+        finally:
+            app.dependency_overrides.clear()
+    finally:
+        db.close()

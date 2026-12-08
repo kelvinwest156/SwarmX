@@ -3,7 +3,7 @@ FastAPI Router for Swarm Specialist Agents, Custom 5-Field Cron Schedules, and S
 All endpoints are strictly tenant-isolated via `get_current_tenant` / `require_active_tenant_config`.
 """
 
-from typing import List, Optional
+from typing import List, Optional, Tuple
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
@@ -21,6 +21,7 @@ from database import (
     serialize_knowledge_entry,
 )
 from models import (
+    AgentConfig,
     AgentWorkerResponse,
     AgentWorkerUpdatePayload,
     CronPreviewRequest,
@@ -71,8 +72,9 @@ def patch_swarm_agent(
 @router.post("/agents/{agent_name}/run")
 async def trigger_swarm_agent_now(
     agent_name: str,
-    tenant_id: str = Depends(require_active_tenant_config),
+    tenant_cfg: Tuple[str, AgentConfig] = Depends(require_active_tenant_config),
 ):
+    tenant_id, _ = tenant_cfg
     try:
         result = await run_swarm_agent(tenant_id=tenant_id, agent_name=agent_name, manual=True)
         return result
